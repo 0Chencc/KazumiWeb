@@ -86,11 +86,27 @@ class PluginRegistry {
       throw FormatException('rule $name must be a JSON object');
     }
     final plugin = Plugin.fromJson(Map<String, dynamic>.from(raw));
-    plugins.removeWhere((existing) => existing.name == plugin.name);
-    plugins.add(plugin);
-    await save();
+    await _upsert(plugin);
     KazumiLogger().i('PluginRegistry: installed rule ${plugin.name}');
     return plugin;
+  }
+
+  /// 同名规则原位替换（保留用户排好的顺序），否则追加到末尾。
+  Future<void> _upsert(Plugin plugin) async {
+    final index = plugins.indexWhere((p) => p.name == plugin.name);
+    index < 0 ? plugins.add(plugin) : plugins[index] = plugin;
+    await save();
+  }
+
+  /// 按 [names] 重排展示顺序；未提及的规则保持相对顺序排在最后。
+  Future<void> reorder(List<String> names) async {
+    final byName = {for (final plugin in plugins) plugin.name: plugin};
+    final ordered = names.map(byName.remove).nonNulls.toList();
+    plugins
+      ..clear()
+      ..addAll(ordered)
+      ..addAll(byName.values);
+    await save();
   }
 
   Future<bool> remove(String name) async {
@@ -108,9 +124,7 @@ class PluginRegistry {
     if (plugin.name.isEmpty) {
       throw const FormatException('规则缺少 name 字段');
     }
-    plugins.removeWhere((existing) => existing.name == plugin.name);
-    plugins.add(plugin);
-    await save();
+    await _upsert(plugin);
     KazumiLogger().i('PluginRegistry: imported rule ${plugin.name}');
     return plugin;
   }

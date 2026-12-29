@@ -229,7 +229,7 @@ class BangumiService {
         'id': c['id'],
         'name': c['name'] ?? '',
         'relation': c['relation'] ?? '',
-        'image': (images['large'] ?? images['medium'] ?? '') as String,
+        'image': (images['grid'] ?? images['medium'] ?? '') as String,
         'actors': actors,
       };
     }).toList();
@@ -260,13 +260,14 @@ class BangumiService {
   Future<Map<String, dynamic>> character(int id) async {
     final data = await _getJson('$_v0Base/v0/characters/$id') as Map;
     final images = data['images'] as Map? ?? {};
-    final infobox = (data['infobox'] as List? ?? []).whereType<Map>().map((f) {
-      final v = f['value'];
-      final text = v is List
-          ? v.whereType<Map>().map((e) => e['v'] ?? '').join(' / ')
-          : (v ?? '').toString();
-      return {'key': (f['key'] ?? '').toString(), 'value': text};
-    }).where((f) => f['value']!.isNotEmpty).toList();
+    final infobox = (data['infobox'] as List? ?? [])
+        .whereType<Map>()
+        .map((f) => {
+              'key': (f['key'] ?? '').toString(),
+              'value': _infoboxText(f['value']),
+            })
+        .where((f) => f['value']!.isNotEmpty)
+        .toList();
     return {
       'id': data['id'],
       'name': data['name'] ?? '',
@@ -276,24 +277,35 @@ class BangumiService {
     };
   }
 
+  /// infobox 的值为字符串或 [{k?, v}]；带标签的别名输出为「标签：值」。
+  static String _infoboxText(Object? value) {
+    if (value is! List) return (value ?? '').toString().trim();
+    return value.whereType<Map>().map((e) {
+      final text = (e['v'] ?? '').toString();
+      final label = (e['k'] ?? '').toString();
+      return label.isEmpty ? text : '$label：$text';
+    }).join(' / ');
+  }
+
+  /// GET `/api/bangumi/character/<id>`/comments → {items}
+  Future<Map<String, dynamic>> characterComments(int id) async {
+    final data = await _getJson('$_nextBase/p1/characters/$id/comments');
+    return {'items': _mapThreads(data)};
+  }
+
   /// GET `/api/bangumi/<id>`/comments?offset → {total, items}
   Future<Map<String, dynamic>> comments(int id, {int offset = 0}) async {
     final data =
         await _getJson('$_nextBase/p1/subjects/$id/comments?limit=20&offset=$offset');
-    final items = (data['data'] as List? ?? []).whereType<Map>().map((c) {
-      final user = c['user'] as Map? ?? {};
-      final avatar = user['avatar'] as Map? ?? {};
-      return {
-        'user': {
-          'username': user['username'] ?? '',
-          'nickname': user['nickname'] ?? '',
-          'avatar': avatar['medium'] ?? '',
-        },
-        'rate': c['rate'] ?? 0,
-        'comment': c['comment'] ?? '',
-        'updatedAt': c['updatedAt'] ?? 0,
-      };
-    }).toList();
+    final items = (data['data'] as List? ?? [])
+        .whereType<Map>()
+        .map((c) => {
+              'user': _mapUser(c['user']),
+              'rate': c['rate'] ?? 0,
+              'comment': c['comment'] ?? '',
+              'updatedAt': c['updatedAt'] ?? 0,
+            })
+        .toList();
     return {'total': data['total'] ?? items.length, 'items': items};
   }
 
@@ -317,7 +329,7 @@ class BangumiService {
         'id': staff['id'],
         'name': staff['name'] ?? '',
         'nameCN': staff['nameCN'] ?? '',
-        'image': (images['medium'] ?? images['large'] ?? '') as String,
+        'image': (images['grid'] ?? images['medium'] ?? '') as String,
         'positions': positions,
       };
     }).toList();
@@ -354,33 +366,7 @@ class BangumiService {
     final epInfo = _mapEpisode(page.first as Map);
     final epId = epInfo['id'];
     final data = await _getJson('$_nextBase/p1/episodes/$epId/comments');
-    final items = (data as List? ?? []).whereType<Map>().map((c) {
-      final user = c['user'] as Map? ?? {};
-      final avatar = user['avatar'] as Map? ?? {};
-      return {
-        'user': {
-          'username': user['username'] ?? '',
-          'nickname': user['nickname'] ?? '',
-          'avatar': avatar['medium'] ?? '',
-        },
-        'content': c['content'] ?? '',
-        'createdAt': c['createdAt'] ?? 0,
-        'replies': (c['replies'] as List? ?? []).whereType<Map>().map((r) {
-          final rUser = r['user'] as Map? ?? {};
-          final rAvatar = rUser['avatar'] as Map? ?? {};
-          return {
-            'user': {
-              'username': rUser['username'] ?? '',
-              'nickname': rUser['nickname'] ?? '',
-              'avatar': rAvatar['medium'] ?? '',
-            },
-            'content': r['content'] ?? '',
-            'createdAt': r['createdAt'] ?? 0,
-          };
-        }).toList(),
-      };
-    }).toList();
-    return {'episode': epInfo, 'items': items};
+    return {'episode': epInfo, 'items': _mapThreads(data)};
   }
 
   // ====== 映射（bgm 原始 JSON → 旧 /api/* 的 BangumiItemJson 形状） ======
@@ -416,8 +402,33 @@ class BangumiService {
           .whereType<Map>()
           .map((t) => {'name': t['name'] ?? '', 'count': t['count'] ?? 0})
           .toList(),
+      // 人工维护的公共标签：/p1 为 metaTags，/v0 为 meta_tags
+      'metaTags': raw['metaTags'] ?? raw['meta_tags'] ?? const [],
       'alias': _resolveAliases(raw),
     };
+  }
+
+  Map<String, dynamic> _mapUser(Object? raw) {
+    final user = raw is Map ? raw : const {};
+    final avatar = user['avatar'] as Map? ?? {};
+    return {
+      'username': user['username'] ?? '',
+      'nickname': user['nickname'] ?? '',
+      'avatar': avatar['medium'] ?? '',
+    };
+  }
+
+  /// 带回复的讨论串（分集评论与角色吐槽同形）。
+  List<Map<String, dynamic>> _mapThreads(Object? raw) {
+    return (raw as List? ?? [])
+        .whereType<Map>()
+        .map((c) => {
+              'user': _mapUser(c['user']),
+              'content': c['content'] ?? '',
+              'createdAt': c['createdAt'] ?? 0,
+              'replies': _mapThreads(c['replies']),
+            })
+        .toList();
   }
 
   Map<String, dynamic> _mapEpisode(Map raw) {
@@ -447,7 +458,8 @@ class BangumiService {
     final airtime = raw['airtime'];
     if (airtime is Map) {
       final nested = (airtime['date'] ?? '').toString().trim();
-      if (nested.isNotEmpty) return nested;
+      // 未定档的条目给出 0000-00-00
+      if (nested.isNotEmpty && nested != '0000-00-00') return nested;
     }
     return '';
   }

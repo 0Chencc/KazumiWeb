@@ -14,11 +14,9 @@ import 'package:kazumi_web/core/kazumi_importer.dart';
 import 'package:kazumi_web/core/tray_service.dart';
 import 'package:kazumi_web/core/library_store.dart';
 import 'package:kazumi_web/core/plugin_registry.dart';
+import 'package:kazumi_web/core/release_checker.dart';
 import 'package:kazumi_web/core/source_resolver.dart';
-import 'package:dio/dio.dart';
-
 import 'package:kazumi_web/logger.dart';
-import 'package:kazumi_web/request/core/dio_factory.dart';
 import 'package:kazumi_web/server.dart';
 import 'package:kazumi_web/services/storage/storage.dart';
 
@@ -75,9 +73,8 @@ class AppState extends ChangeNotifier {
   String _desktopFingerprint = '';
   bool _syncing = false;
 
-  /// 检测到的新版本 tag（如 'v0.3.0'），null 表示已是最新或未知。
-  String? updateAvailable;
-  String updateUrl = 'https://github.com/0Chencc/KazumiWeb/releases';
+  /// 检测到的新版本，null 表示已是最新或未知。
+  AppRelease? newRelease;
 
   Future<void> bootstrap() async {
     try {
@@ -166,36 +163,14 @@ class AppState extends ChangeNotifier {
   /// 检查 GitHub releases 是否有新版本。仓库尚无 release 或网络失败时静默。
   Future<void> _checkUpdate() async {
     try {
-      final response = await DioFactory.rulesRepoDio.get<Map<String, dynamic>>(
-        'https://api.github.com/repos/0Chencc/KazumiWeb/releases/latest',
-        options: Options(responseType: ResponseType.json),
-      );
-      final tag = response.data?['tag_name'] as String?;
-      final htmlUrl = response.data?['html_url'] as String?;
-      if (tag == null) return;
-      final latest = tag.replaceFirst(RegExp('^v'), '');
-      if (latest != appVersion && _isNewer(latest, appVersion)) {
-        updateAvailable = tag;
-        if (htmlUrl != null) updateUrl = htmlUrl;
-        logInfo('发现新版本 $tag（当前 v$appVersion）');
-        notifyListeners();
-      }
+      final latest = await fetchLatestRelease();
+      if (latest == null || !latest.isNewerThan(appVersion)) return;
+      newRelease = latest;
+      logInfo('发现新版本 ${latest.tag}（当前 v$appVersion）');
+      notifyListeners();
     } catch (_) {
-      // 无 release / 网络不可达：静默
+      // 网络不可达：静默
     }
-  }
-
-  static bool _isNewer(String a, String b) {
-    List<int> parse(String v) =>
-        v.split('.').map((s) => int.tryParse(s) ?? 0).toList();
-    final pa = parse(a);
-    final pb = parse(b);
-    for (var i = 0; i < 3; i++) {
-      final x = i < pa.length ? pa[i] : 0;
-      final y = i < pb.length ? pb[i] : 0;
-      if (x != y) return x > y;
-    }
-    return false;
   }
 
   /// 运行期跟随桌面版：每 60 秒比对数据文件指纹（mtime），有变化才做
@@ -472,7 +447,7 @@ class _StatusPageState extends State<StatusPage> with WindowListener {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.error_outline, size: 48, color: scheme.error),
+          Icon(Icons.error_outline_rounded, size: 48, color: scheme.error),
           const SizedBox(height: 12),
           Text(state.fatalError!, textAlign: TextAlign.center),
         ],
@@ -485,6 +460,8 @@ class _StatusPageState extends State<StatusPage> with WindowListener {
     final url = _currentUrl;
     return Card.filled(
       margin: EdgeInsets.zero,
+      color: scheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: url == null
@@ -582,7 +559,7 @@ class _StatusPageState extends State<StatusPage> with WindowListener {
     );
   }
 
-  // 规则的安装与更新在 web 端（我的 → 规则管理）完成，这里只展示状态。
+  // 规则的安装与更新在 web 端（我的 → 规则）完成，这里只展示状态。
   Widget _buildRulesRow(ColorScheme scheme, AppState state) {
     final count = state.registry?.plugins.length ?? 0;
     return Column(
@@ -594,23 +571,23 @@ class _StatusPageState extends State<StatusPage> with WindowListener {
                 size: 18, color: scheme.onSurfaceVariant),
             const SizedBox(width: 6),
             Text(count == 0
-                ? '尚未安装规则（可在 web 端「我的 → 规则管理」安装）'
+                ? '尚未安装规则（可在 web 端「我的 → 规则」安装）'
                 : '视频源规则：$count 条'),
           ],
         ),
-        if (state.updateAvailable != null)
+        if (state.newRelease case final release?)
           Padding(
             padding: const EdgeInsets.only(top: 6),
             child: InkWell(
               borderRadius: BorderRadius.circular(6),
-              onTap: () => launchUrl(Uri.parse(state.updateUrl)),
+              onTap: () => launchUrl(Uri.parse(release.url)),
               child: Row(
                 children: [
                   Icon(Icons.new_releases_rounded,
                       size: 18, color: scheme.tertiary),
                   const SizedBox(width: 6),
                   Text(
-                    '新版本 ${state.updateAvailable} 可用，点击查看',
+                    '新版本 ${release.tag} 可用，点击查看',
                     style: TextStyle(color: scheme.tertiary),
                   ),
                 ],
@@ -701,7 +678,7 @@ class _StatusPageState extends State<StatusPage> with WindowListener {
     return DecoratedBox(
       decoration: BoxDecoration(
         color: scheme.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(20),
       ),
       child: ValueListenableBuilder<List<String>>(
         valueListenable: logLines,
@@ -710,7 +687,7 @@ class _StatusPageState extends State<StatusPage> with WindowListener {
           return SelectionArea(
             child: ListView.builder(
               reverse: true,
-              padding: const EdgeInsets.all(10),
+              padding: const EdgeInsets.all(16),
               itemCount: lines.length,
               itemBuilder: (context, index) {
                 final line = lines[lines.length - 1 - index];

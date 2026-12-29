@@ -109,7 +109,8 @@ class LibraryStore {
         };
     entry['lastWatchEpisode'] = episode;
     entry['lastWatchEpisodeName'] = episodeName;
-    entry['lastWatchTime'] = DateTime.now().millisecondsSinceEpoch;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    entry['lastWatchTime'] = now;
     if (lastSrc.isNotEmpty) {
       entry['lastSrc'] = lastSrc;
     }
@@ -124,13 +125,14 @@ class LibraryStore {
       'episode': episode,
       'road': road,
       'progressMs': progressMs,
+      'updatedAtMs': now,
     };
     if (deviceId != null && deviceId.isNotEmpty) {
       final devices = entry['devices'];
       final map = devices is Map
           ? Map<String, dynamic>.from(devices)
           : <String, dynamic>{};
-      map[deviceId] = DateTime.now().millisecondsSinceEpoch;
+      map[deviceId] = now;
       entry['devices'] = map;
     }
     _histories[key] = entry;

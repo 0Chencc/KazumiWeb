@@ -1,5 +1,18 @@
 import 'package:flutter/material.dart';
 
+/// 可选配色，与桌面端「配色方案」一致；第一项为默认。
+const Map<String, ({String label, Color color})> themeSeeds = {
+  'green': (label: '绿色', color: Colors.green),
+  'teal': (label: '青色', color: Colors.teal),
+  'blue': (label: '蓝色', color: Colors.blue),
+  'indigo': (label: '靛蓝色', color: Colors.indigo),
+  'violet': (label: '紫罗兰色', color: Color(0xFF6750A4)),
+  'pink': (label: '粉红色', color: Colors.pink),
+  'yellow': (label: '黄色', color: Colors.yellow),
+  'orange': (label: '橙色', color: Colors.orange),
+  'deepOrange': (label: '深橙色', color: Colors.deepOrange),
+};
+
 /// 构建与桌面端 `ThemeData(useMaterial3: true, colorSchemeSeed: seed,
 /// brightness: ...)` 同源的 ColorScheme。
 ///
@@ -77,11 +90,15 @@ Map<String, String> exportColorTokens(ColorScheme cs) {
 
 /// 导出 Material 3 type scale 的全部 15 个 role。
 ///
-/// 取自 `ThemeData(useMaterial3: true).textTheme`，与桌面端走的是同一份
-/// `Typography.material2021`，输出 fontSize/fontWeight/letterSpacing/height
-/// 四个几何字段。颜色不导出——颜色随 ColorScheme 在前端单独应用。
+/// 与桌面端走的是同一份 `Typography.material2021`，输出
+/// fontSize/fontWeight/letterSpacing/height 四个几何字段。颜色不导出——
+/// 颜色随 ColorScheme 在前端单独应用。
+///
+/// `ThemeData.textTheme` 本身只有颜色，字号等几何字段由 `Theme.of` 按语言
+/// 合并进来；中文界面对应 dense。
 Map<String, Map<String, dynamic>> exportTypographyTokens() {
-  final tt = ThemeData(useMaterial3: true).textTheme;
+  final theme = ThemeData(useMaterial3: true);
+  final tt = ThemeData.localize(theme, theme.typography.dense).textTheme;
   return {
     'displayLarge': _styleOf(tt.displayLarge),
     'displayMedium': _styleOf(tt.displayMedium),

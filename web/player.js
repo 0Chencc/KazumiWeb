@@ -1,810 +1,1038 @@
-// ====== Danmaku ======
-class DanmakuLayer {
-  constructor(video, container) {
-    this.video = video;
-    this.canvas = document.createElement("canvas");
-    this.canvas.className = "danmaku-canvas";
-    container.append(this.canvas);
-    this.ctx = this.canvas.getContext("2d");
-    this.items = [];
-    this.cursor = 0;
-    this.activeRolling = [];
-    this.activeFixed = [];
-    this.lanes = { rolling: [], top: [], bottom: [] };
-    this.lineH = 28;
-    this.lastVideoTime = 0;
-    this.lastTickAt = 0;
-    this.rafId = null;
-    this.config = this.loadConfig();
-    this.applyVisibility();
+"use strict";
 
-    this.resizeObs = new ResizeObserver(() => this.resize());
-    this.resizeObs.observe(container);
-    this.resize();
-    this.start();
-  }
+// ============================================================
+// 播放与快捷键偏好
+// ============================================================
+const VIDEO_FITS = [
+  { key: "contain", label: "自动" },
+  { key: "cover", label: "裁切填充" },
+  { key: "fill", label: "拉伸填充" },
+  { key: "4:3", label: "4:3" },
+];
+const PLAY_SPEEDS = Array.from({ length: 12 }, (_, i) => (i + 1) / 4);
+const PLAYER_DEFAULTS = { resume: true, autoNext: true, fit: "contain", speed: 1, skip: 80, holdSpeed: 2, arrow: 10, linger: 4 };
+const playerConfig = () => ({ ...PLAYER_DEFAULTS, ...pref("playerPrefs", {}) });
 
-  loadConfig() {
-    try {
-      const stored = JSON.parse(localStorage.getItem("danmakuConfig") || "{}");
-      return {
-        enabled: stored.enabled !== false,
-        fontSize: stored.fontSize || 22,
-        opacity: typeof stored.opacity === "number" ? stored.opacity : 0.8,
-        speed: stored.speed || 10,
-      };
-    } catch (_) {
-      return { enabled: true, fontSize: 22, opacity: 0.8, speed: 10 };
-    }
-  }
-
-  saveConfig() {
-    try {
-      localStorage.setItem("danmakuConfig", JSON.stringify(this.config));
-    } catch (_) {}
-  }
-
-  setConfig(patch) {
-    Object.assign(this.config, patch);
-    this.saveConfig();
-    this.applyVisibility();
-    this.recomputeLanes();
-  }
-
-  applyVisibility() {
-    this.canvas.classList.toggle("is-hidden", !this.config.enabled);
-  }
-
-  resize() {
-    const rect = this.canvas.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    this.canvas.width = Math.max(1, Math.round(rect.width * dpr));
-    this.canvas.height = Math.max(1, Math.round(rect.height * dpr));
-    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.cssWidth = rect.width;
-    this.cssHeight = rect.height;
-    this.recomputeLanes();
-  }
-
-  recomputeLanes() {
-    const lineH = this.config.fontSize + 6;
-    this.lineH = lineH;
-    const maxLanes = Math.max(1, Math.floor(this.cssHeight * 0.75 / lineH));
-    const reset = (arr) => {
-      const out = new Array(maxLanes).fill(0);
-      for (let i = 0; i < Math.min(arr.length, maxLanes); i++) out[i] = arr[i];
-      return out;
-    };
-    this.lanes.rolling = reset(this.lanes.rolling);
-    this.lanes.top = reset(this.lanes.top);
-    this.lanes.bottom = reset(this.lanes.bottom);
-  }
-
-  load(items) {
-    this.items = (items || []).slice().sort((a, b) => a.time - b.time);
-    this.cursor = 0;
-    this.activeRolling = [];
-    this.activeFixed = [];
-    this.lanes.rolling = this.lanes.rolling.map(() => 0);
-    this.lanes.top = this.lanes.top.map(() => 0);
-    this.lanes.bottom = this.lanes.bottom.map(() => 0);
-  }
-
-  get count() { return this.items.length; }
-
-  start() {
-    if (this.rafId != null) return;
-    const tick = (now) => {
-      if (!this.lastTickAt) this.lastTickAt = now;
-      const dt = Math.min(0.1, (now - this.lastTickAt) / 1000);
-      this.lastTickAt = now;
-      this.update(dt);
-      this.render();
-      this.rafId = requestAnimationFrame(tick);
-    };
-    this.rafId = requestAnimationFrame(tick);
-  }
-
-  stop() {
-    if (this.rafId != null) cancelAnimationFrame(this.rafId);
-    this.rafId = null;
-  }
-
-  dispose() {
-    this.stop();
-    try { this.resizeObs.disconnect(); } catch (_) {}
-    this.canvas.remove();
-  }
-
-  update(dt) {
-    if (!this.config.enabled || !this.items.length || !this.video) return;
-    const now = this.video.currentTime;
-    if (Math.abs(now - this.lastVideoTime) > 1) {
-      // seek
-      let lo = 0, hi = this.items.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (this.items[mid].time < now) lo = mid + 1; else hi = mid;
-      }
-      this.cursor = lo;
-      this.activeRolling = [];
-      this.activeFixed = [];
-    }
-    this.lastVideoTime = now;
-    if (this.video.paused) return;
-
-    while (this.cursor < this.items.length && this.items[this.cursor].time <= now) {
-      this.emit(this.items[this.cursor]);
-      this.cursor++;
-    }
-
-    for (const d of this.activeRolling) d.x -= d.speed * dt;
-    this.activeRolling = this.activeRolling.filter((d) => d.x + d.width > 0);
-    this.activeFixed = this.activeFixed.filter((d) => now < d.endTime);
-  }
-
-  emit(item) {
-    const W = this.cssWidth, H = this.cssHeight;
-    this.ctx.font = this.config.fontSize + "px sans-serif";
-    const width = this.ctx.measureText(item.message).width;
-    const color = "#" + (item.color || 0xffffff).toString(16).padStart(6, "0");
-    if (item.type === 1) {
-      const duration = this.config.speed;
-      const speed = (W + width) / duration;
-      const now = this.video.currentTime;
-      let laneIdx = -1;
-      for (let i = 0; i < this.lanes.rolling.length; i++) {
-        if (this.lanes.rolling[i] <= now) { laneIdx = i; break; }
-      }
-      if (laneIdx < 0) return;
-      this.lanes.rolling[laneIdx] = now + width / speed + 0.3;
-      this.activeRolling.push({
-        message: item.message, x: W, y: laneIdx * this.lineH + this.config.fontSize,
-        speed, width, color,
-      });
-    } else if (item.type === 4 || item.type === 5) {
-      const top = item.type === 5;
-      const lanes = top ? this.lanes.top : this.lanes.bottom;
-      const now = this.video.currentTime;
-      let laneIdx = -1;
-      for (let i = 0; i < lanes.length; i++) {
-        if (lanes[i] <= now) { laneIdx = i; break; }
-      }
-      if (laneIdx < 0) return;
-      const duration = 4;
-      lanes[laneIdx] = now + duration;
-      const y = top
-        ? laneIdx * this.lineH + this.config.fontSize + 4
-        : H - laneIdx * this.lineH - 8;
-      this.activeFixed.push({
-        message: item.message, x: Math.max(4, (W - width) / 2), y,
-        width, color, endTime: now + duration,
-      });
-    }
-  }
-
-  render() {
-    if (!this.config.enabled) return;
-    const ctx = this.ctx;
-    ctx.clearRect(0, 0, this.cssWidth, this.cssHeight);
-    ctx.globalAlpha = this.config.opacity;
-    ctx.font = this.config.fontSize + "px sans-serif";
-    ctx.textBaseline = "alphabetic";
-    ctx.shadowColor = "rgba(0,0,0,0.85)";
-    ctx.shadowBlur = 3;
-    for (const d of this.activeRolling) {
-      ctx.fillStyle = d.color;
-      ctx.fillText(d.message, d.x, d.y);
-    }
-    for (const d of this.activeFixed) {
-      ctx.fillStyle = d.color;
-      ctx.fillText(d.message, d.x, d.y);
-    }
-  }
+const SHORTCUT_ACTIONS = {
+  playorpause: { label: "播放 / 暂停", keys: [" "] },
+  forward: { label: "快进 / 长按倍速", keys: ["ArrowRight"] },
+  rewind: { label: "快退", keys: ["ArrowLeft"] },
+  skip: { label: "跳过", keys: ["K"] },
+  next: { label: "下一集", keys: ["N"] },
+  prev: { label: "上一集", keys: ["P"] },
+  volumeup: { label: "音量加", keys: ["ArrowUp"] },
+  volumedown: { label: "音量减", keys: ["ArrowDown"] },
+  togglemute: { label: "静音", keys: ["M"] },
+  fullscreen: { label: "全屏", keys: ["F"] },
+  exitfullscreen: { label: "退出全屏", keys: ["Escape"] },
+  toggledanmaku: { label: "弹幕开关", keys: ["D"] },
+  speed1: { label: "倍速：1x", keys: ["1"] },
+  speed2: { label: "倍速：2x", keys: ["2"] },
+  speed3: { label: "倍速：3x", keys: ["3"] },
+  speedup: { label: "倍速加", keys: ["X"] },
+  speeddown: { label: "倍速减", keys: ["Z"] },
+};
+const normalizeKey = (key) => key.length === 1 ? key.toUpperCase() : key;
+// 动作 → 按键数组；返回的是副本，可直接修改后保存
+function playerShortcuts() {
+  const saved = pref("playerShortcuts", {});
+  return Object.fromEntries(Object.entries(SHORTCUT_ACTIONS).map(([action, { keys }]) => [action, [...(saved[action] || keys)]]));
 }
 
-let activeDanmaku = null;
-function disposeDanmaku() {
-  if (activeDanmaku) {
-    try { activeDanmaku.dispose(); } catch (_) {}
-    activeDanmaku = null;
-  }
-}
+// ============================================================
+// 播放列表与观看历史
+// ============================================================
+// 最近一次取得的播放列表：从来源面板进入播放页时不必再请求一次
+let recentRoads = { key: "", roads: [] };
 
-// ====== Progress reporting ======
-let activeProgressTimer = null;
-function disposeProgressReporter() {
-  if (activeProgressTimer != null) {
-    clearInterval(activeProgressTimer);
-    activeProgressTimer = null;
-  }
+async function fetchRoads({ plugin, src }, signal) {
+  const { roads } = await fetchJson("/api/episodes?" + new URLSearchParams({ plugin, src }), { signal });
+  if (!roads.some((road) => road.episodes.length)) throw new Error("播放列表为空");
+  recentRoads = { key: plugin + "\n" + src, roads };
+  return roads;
 }
-async function reportProgress(payload) {
+async function fetchHistory({ plugin, bid }) {
+  if (!bid) return null;
   try {
-    await fetch("/api/history/progress", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-  } catch (_) {
-    // 进度上报失败不打扰用户
-  }
+    return (await fetchJson("/api/history?" + new URLSearchParams({ bangumiId: bid, pluginName: plugin }))).history;
+  } catch (_) { return null; }
+}
+const progressOf = (history, episode) => (history && history.progresses[episode]) || {};
+
+// last 为上次看到的位置，没有记录时为 null
+async function fetchPlaylist(base, signal) {
+  const [roads, history] = await Promise.all([fetchRoads(base, signal), fetchHistory(base)]);
+  const episode = history && history.lastWatchEpisode;
+  return { roads, last: history && { episode, road: progressOf(history, episode).road || 0 } };
+}
+function episodeParams(base, road, index, episode) {
+  return { ...base, road, episode: index + 1, episodeUrl: episode.src, name: episode.name };
 }
 
-// 当前播放页持有的 hls.js 实例，跳出页面时销毁
-let activeHls = null;
-function disposeHls() {
-  if (activeHls) {
-    try { activeHls.destroy(); } catch (_) {}
-    activeHls = null;
-  }
-}
-
-// 懒加载 hls.js（只在需要时）
-let hlsLoaderPromise = null;
-function ensureHlsLoaded() {
-  if (typeof Hls !== "undefined") return Promise.resolve();
-  if (hlsLoaderPromise) return hlsLoaderPromise;
-  hlsLoaderPromise = new Promise((resolve, reject) => {
-    const s = document.createElement("script");
-    s.src = "/assets/hls.min.js";
-    s.async = true;
-    s.onload = () => resolve();
-    s.onerror = () => reject(new Error("hls.js 加载失败"));
-    document.head.append(s);
+// ============================================================
+// 视频流：原生 HLS 优先，否则用 hls.js
+// ============================================================
+let hlsLibrary = null;
+function loadHlsLibrary() {
+  hlsLibrary = hlsLibrary || new Promise((resolve, reject) => {
+    document.head.append(el("script", { src: "/assets/hls.min.js", onload: resolve, onerror: () => { hlsLibrary = null; reject(new Error("播放组件加载失败")); } }));
   });
-  return hlsLoaderPromise;
+  return hlsLibrary;
 }
+const isHlsSource = (source) => source.streamType === "hls" || /\.m3u8/i.test(source.originalUrl || "");
+const nativeHls = (video) => ["application/vnd.apple.mpegurl", "application/x-mpegURL", "audio/mpegurl"].some((type) => video.canPlayType(type));
 
-function nativeHlsSupported(video) {
-  return !!(
-    video.canPlayType("application/vnd.apple.mpegurl") ||
-    video.canPlayType("application/x-mpegURL") ||
-    video.canPlayType("audio/mpegurl")
-  );
-}
-
-async function attachStream(video, data, onError) {
-  const streamType = data.streamType || "unknown";
-  const looksLikeHls = streamType === "hls" || /\.m3u8/i.test(data.originalUrl || "");
-
-  if (looksLikeHls && !nativeHlsSupported(video)) {
-    try {
-      await ensureHlsLoaded();
-    } catch (e) {
-      onError("加载 hls.js 失败：" + e.message);
-      return;
-    }
-    const hls = new Hls({
-      enableWorker: true,
-      lowLatencyMode: false,
-    });
-    activeHls = hls;
-    hls.on(Hls.Events.ERROR, (_, info) => {
-      if (info.fatal) {
-        switch (info.type) {
-          case Hls.ErrorTypes.NETWORK_ERROR:
-            hls.startLoad();
-            break;
-          case Hls.ErrorTypes.MEDIA_ERROR:
-            hls.recoverMediaError();
-            break;
-          default:
-            onError("HLS 错误：" + (info.details || info.type));
-            disposeHls();
-        }
-      }
-    });
-    hls.loadSource(data.playUrl);
-    hls.attachMedia(video);
-  } else {
-    video.src = data.playUrl;
+// 返回 hls.js 实例；由浏览器直接播放时返回 null
+async function attachStream(video, source, signal, { onMediaError, onFatal }) {
+  if (!isHlsSource(source) || nativeHls(video)) {
+    video.src = source.playUrl;
+    return null;
   }
+  await loadHlsLibrary();
+  if (signal.aborted) return null;
+  const hls = new Hls({ enableWorker: true, lowLatencyMode: false });
+  hls.on(Hls.Events.ERROR, (_, info) => {
+    if (!info.fatal) return;
+    if (info.type === Hls.ErrorTypes.MEDIA_ERROR) onMediaError();
+    else if (info.type === Hls.ErrorTypes.NETWORK_ERROR && hls.levels.length) hls.startLoad();
+    else onFatal();
+  });
+  hls.loadSource(source.playUrl);
+  hls.attachMedia(video);
+  return hls;
 }
 
-
-// ====== 视频元素资源释放 ======
-// iOS Safari 的视频解码管线不随 DOM 移除而释放，且同时存在的管线有
-// 硬上限（1~3 个）——不显式释放旧 video，切集后新视频会"一次 206 即死"。
-// 标准释放手法：pause → 摘除 src → load()。
-let activeVideoEl = null;
-function disposeActiveVideo() {
-  const v = activeVideoEl;
-  activeVideoEl = null;
-  if (!v) return;
-  try {
-    v.pause();
-    v.removeAttribute("src");
-    while (v.firstChild) v.removeChild(v.firstChild);
-    v.load();
-  } catch (_) {}
-}
-
-// ====== 键盘快捷键（桌面浏览器） ======
-// Space 播放/暂停 · ←/→ ±5s · ↑/↓ 音量 · F 全屏 · M 静音 · P 画中画
-let _playerKeyHandler = null;
-function disposePlayerKeys() {
-  if (_playerKeyHandler) {
-    document.removeEventListener("keydown", _playerKeyHandler);
-    _playerKeyHandler = null;
-  }
-}
-function bindPlayerKeys(video) {
-  disposePlayerKeys();
-  _playerKeyHandler = (ev) => {
-    const tag = (ev.target && ev.target.tagName) || "";
-    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
-    switch (ev.key) {
-      case " ":
-        ev.preventDefault();
-        if (video.paused) video.play();
-        else video.pause();
-        break;
-      case "ArrowLeft":
-        ev.preventDefault();
-        video.currentTime = Math.max(0, video.currentTime - 5);
-        break;
-      case "ArrowRight":
-        ev.preventDefault();
-        video.currentTime = video.currentTime + 5;
-        break;
-      case "ArrowUp":
-        ev.preventDefault();
-        video.volume = Math.min(1, video.volume + 0.1);
-        break;
-      case "ArrowDown":
-        ev.preventDefault();
-        video.volume = Math.max(0, video.volume - 0.1);
-        break;
-      case "f":
-      case "F":
-        if (document.fullscreenElement) document.exitFullscreen();
-        else if (video.requestFullscreen) video.requestFullscreen();
-        break;
-      case "m":
-      case "M":
-        video.muted = !video.muted;
-        break;
-      case "p":
-      case "P":
-        togglePictureInPicture(video);
-        break;
-    }
-  };
-  document.addEventListener("keydown", _playerKeyHandler);
-}
-
-// ====== 画中画 ======
-// 标准 API（Chrome/Edge）与 WebKit presentation mode（iOS/macOS Safari）
+// 标准画中画（Chrome / Edge）与 WebKit presentation mode（Safari）
 function pipSupported(video) {
-  return (
-    (document.pictureInPictureEnabled && !video.disablePictureInPicture) ||
-    typeof video.webkitSetPresentationMode === "function"
-  );
+  return document.pictureInPictureEnabled || typeof video.webkitSetPresentationMode === "function";
 }
-async function togglePictureInPicture(video) {
+async function togglePip(video) {
   try {
-    if (typeof video.webkitSetPresentationMode === "function" &&
-        !document.pictureInPictureEnabled) {
-      const mode = video.webkitPresentationMode;
-      video.webkitSetPresentationMode(mode === "picture-in-picture" ? "inline" : "picture-in-picture");
+    if (!document.pictureInPictureEnabled) video.webkitSetPresentationMode(video.webkitPresentationMode === "picture-in-picture" ? "inline" : "picture-in-picture");
+    else if (document.pictureInPictureElement === video) await document.exitPictureInPicture();
+    else await video.requestPictureInPicture();
+  } catch (_) { toast("当前无法使用画中画"); }
+}
+// Safari 走 AirPlay，Chrome 走 Remote Playback
+const castSupported = (video) => !!(video.webkitShowPlaybackTargetPicker || (video.remote && video.remote.prompt));
+function openCast(video) {
+  if (video.webkitShowPlaybackTargetPicker) { video.webkitShowPlaybackTargetPicker(); return; }
+  video.remote.prompt().catch((e) => { if (e.name !== "NotAllowedError") toast("没有发现可用的投屏设备"); });
+}
+
+// ============================================================
+// 播放器组件
+// ============================================================
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+function clock(seconds) {
+  const total = Math.max(0, Math.floor(seconds || 0));
+  const hours = Math.floor(total / 3600);
+  return [...(hours ? [hours] : []), Math.floor(total / 60) % 60, total % 60].map(pad2).join(":");
+}
+const speedText = (speed) => speed.toFixed(2).replace(/0$/, "") + "x";
+const spinner = (size) => el("span", { class: "spinner", style: "--size:" + size + "px", html: '<svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="21"/></svg>' });
+const isCoarse = () => matchMedia("(pointer: coarse)").matches;
+const RECOVER_INTERVAL = 5000;
+
+// 顶部居中的操作反馈：跳转 / 倍速 / 音量，同一时刻只显示一个
+function createHud() {
+  const seekIcon = iconNode("fast_forward", 22);
+  const seekTitle = el("div", { class: "t-label-large w600 clamp-1 tnum" });
+  const seekTime = el("div", { class: "t-body-small c-variant clamp-1 tnum" });
+  const speedValue = el("span", {});
+  const volumeIcon = iconNode("volume_up", 20);
+  const seek = el("div", { class: "hud hud-seek" }, el("span", { class: "hud-badge" }, seekIcon), el("div", { class: "tile-body" }, seekTitle, seekTime));
+  const speed = el("div", { class: "hud hud-speed t-label-medium w700" }, el("span", { class: "hud-badge" }, iconNode("speed", 15)), speedValue);
+  const volume = el("div", { class: "hud hud-volume" }, el("span", { class: "hud-badge" }, volumeIcon), el("span", { class: "hud-track" }));
+  let timer = null;
+  const show = (active) => {
+    clearTimeout(timer);
+    [seek, speed, volume].forEach((hud) => hud.classList.toggle("is-visible", hud === active));
+  };
+  return {
+    node: el("div", { class: "player-huds" }, seek, speed, volume),
+    seek(target, position, duration, cancelled) {
+      const forward = target >= position;
+      seekIcon.innerHTML = iconSvg(cancelled ? "close" : forward ? "fast_forward" : "fast_rewind");
+      seekTitle.textContent = cancelled ? "松开取消" : (forward ? "+" : "-") + clock(Math.abs(target - position));
+      seekTime.textContent = cancelled ? "移回画面继续调整" : clock(target) + " / " + clock(duration);
+      seek.style.setProperty("--ratio", target / duration);
+      show(seek);
+    },
+    speed(value) {
+      speedValue.textContent = speedText(value);
+      show(speed);
+    },
+    volume(value) {
+      volumeIcon.innerHTML = iconSvg(value <= 0 ? "volume_off" : value < 45 ? "volume_down" : "volume_up");
+      volume.style.setProperty("--ratio", value / 100);
+      show(volume);
+    },
+    hide(delay) {
+      clearTimeout(timer);
+      timer = setTimeout(show, delay || 0);
+    },
+  };
+}
+
+// 进度条：拖动时只移动目标位置，松手才真正跳转
+function createProgress(player) {
+  const preview = el("span", { class: "progress-preview tnum" });
+  const node = el("div", { class: "progress", role: "slider", "aria-label": "播放进度", "aria-valuemin": 0, "aria-valuemax": 100 },
+    el("span", { class: "progress-track" }), el("span", { class: "progress-thumb" }), preview);
+  const fractionAt = (ev) => {
+    const rect = node.getBoundingClientRect();
+    return clamp((ev.clientX - rect.left) / rect.width, 0, 1);
+  };
+  const finish = (cancelled) => {
+    if (!node.classList.contains("is-dragging")) return;
+    node.classList.remove("is-dragging");
+    player.endScrub(cancelled);
+  };
+  node.addEventListener("pointerdown", (ev) => {
+    if (ev.button || !player.duration) return;
+    node.setPointerCapture(ev.pointerId);
+    node.classList.add("is-dragging");
+    player.scrubTo(fractionAt(ev) * player.duration);
+  });
+  node.addEventListener("pointermove", (ev) => {
+    const fraction = fractionAt(ev);
+    if (node.classList.contains("is-dragging")) player.scrubTo(fraction * player.duration);
+    node.classList.toggle("is-previewing", ev.pointerType === "mouse" && player.duration > 0);
+    node.style.setProperty("--preview", fraction);
+    preview.textContent = clock(fraction * player.duration);
+  });
+  node.addEventListener("pointerleave", () => node.classList.remove("is-previewing"));
+  node.addEventListener("pointerup", () => finish(false));
+  node.addEventListener("pointercancel", () => finish(true));
+  return node;
+}
+
+// 画面手势。鼠标：单击播放、双击全屏；触屏：单击显隐控制层、双击播放、横拖跳转、右侧竖拖音量；长按倍速
+const DOUBLE_TAP_MS = 250;
+const DRAG_SLOP = 18;
+
+function bindSurface(player, surface) {
+  let touch = false;
+  let tapTimer = null;
+  let drag = null;
+
+  const onTap = () => { if (!touch) player.togglePlay(); else if (player.awake) player.sleep(); else player.wake(); };
+  const onDoubleTap = () => { if (touch) player.togglePlay(); else player.toggleFullscreen(); };
+  surface.addEventListener("click", () => {
+    if (player.locked) { onTap(); return; }
+    if (tapTimer) {
+      clearTimeout(tapTimer);
+      tapTimer = null;
+      onDoubleTap();
       return;
     }
-    if (document.pictureInPictureElement === video) await document.exitPictureInPicture();
-    else await video.requestPictureInPicture();
-  } catch (_) {
-    // 部分浏览器要求用户手势内调用；静默失败即可
+    tapTimer = setTimeout(() => { tapTimer = null; onTap(); }, DOUBLE_TAP_MS);
+  });
+  onLongPress(surface, () => { if (!player.locked) player.boost(true); }, () => player.boost(false));
+
+  const isAtEdge = (ev) => {
+    const r = surface.getBoundingClientRect();
+    return ev.clientX <= r.left + 16 || ev.clientX >= r.right - 15 || ev.clientY <= r.top + 25 || ev.clientY >= r.bottom - 15;
+  };
+  function dragSeek(ev, dx) {
+    if (!player.duration) return;
+    const cancelled = isAtEdge(ev);
+    if (!cancelled && !drag.cancelled) player.scrubTo(player.position + dx * 180 / window.innerWidth);
+    drag.cancelled = cancelled;
+    player.hud.seek(player.position, player.video.currentTime, player.duration, cancelled);
   }
+  function dragVolume(dy) {
+    drag.volume = clamp(drag.volume - dy / (window.innerHeight * 0.03), 0, 100);
+    player.setVolume(drag.volume, 650);
+  }
+  surface.addEventListener("pointerdown", (ev) => {
+    touch = ev.pointerType !== "mouse";
+    if (!touch || player.locked || !player.ready || isAtEdge(ev)) return;
+    drag = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, right: ev.clientX > window.innerWidth / 2, axis: "", cancelled: false, volume: player.video.volume * 100 };
+  });
+  surface.addEventListener("pointermove", (ev) => {
+    if (!drag || ev.pointerId !== drag.id || player.boosting) return;
+    const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+    if (!drag.axis && Math.hypot(dx, dy) < DRAG_SLOP) return;
+    drag.axis = drag.axis || (Math.abs(dx) > Math.abs(dy) ? "x" : "y");
+    drag.x = ev.clientX;
+    drag.y = ev.clientY;
+    if (drag.axis === "x") dragSeek(ev, dx);
+    else if (drag.right) dragVolume(dy);
+  });
+  const finish = (cancelled) => {
+    if (drag && drag.axis === "x") {
+      player.endScrub(cancelled || drag.cancelled);
+      player.hud.hide();
+    }
+    drag = null;
+  };
+  surface.addEventListener("pointerup", () => finish(false));
+  surface.addEventListener("pointercancel", () => finish(true));
+}
+
+function bindShortcuts(page, player, onStep) {
+  const shortcuts = playerShortcuts();
+  const actions = {
+    playorpause: () => player.togglePlay(),
+    rewind: () => player.seekBy(-player.config.arrow),
+    skip: () => player.seekBy(player.config.skip),
+    next: () => onStep(1),
+    prev: () => onStep(-1),
+    volumeup: () => player.setVolume(player.volume + 10, 1000),
+    volumedown: () => player.setVolume(player.volume - 10, 1000),
+    togglemute: () => player.toggleMute(),
+    fullscreen: () => player.toggleFullscreen(),
+    exitfullscreen: () => { if (document.fullscreenElement) document.exitFullscreen(); },
+    toggledanmaku: () => player.toggleDanmaku(),
+    speed1: () => player.setSpeed(1),
+    speed2: () => player.setSpeed(2),
+    speed3: () => player.setSpeed(3),
+    speedup: () => player.stepSpeed(1),
+    speeddown: () => player.stepSpeed(-1),
+  };
+  let forwardKey = "";   // 按住中的快进键：短按跳转，按住倍速
+  const actionOf = (ev) => {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.target.closest("input, textarea")) return null;
+    if (document.querySelector(".scrim:not(.is-closing), .menu")) return null;
+    return Object.keys(shortcuts).find((action) => shortcuts[action].includes(normalizeKey(ev.key)));
+  };
+  page.on(document, "keydown", (ev) => {
+    const action = actionOf(ev);
+    if (!action) return;
+    ev.preventDefault();
+    if (action !== "forward") { if (!ev.repeat) actions[action](); return; }
+    forwardKey = ev.key;
+    if (ev.repeat) player.boost(true);
+  }, true);
+  page.on(document, "keyup", (ev) => {
+    if (actionOf(ev)) ev.preventDefault();   // 避免空格同时触发聚焦中的按钮
+    if (ev.key !== forwardKey) return;
+    forwardKey = "";
+    if (player.boosting) player.boost(false);
+    else player.seekBy(player.config.arrow);
+  }, true);
+  // 失去焦点后收不到 keyup
+  page.on(window, "blur", () => { forwardKey = ""; player.boost(false); });
 }
 
 // ============================================================
-// 播放页：视频 + 控件行 + 弹幕设置（SettingsSliderTile 风格）
+// 播放器：视频、弹幕与控制层
 // ============================================================
-async function renderPlayer(params) {
-  disposeActiveVideo();
-  disposeHls();
-  disposeDanmaku();
-  disposeProgressReporter();
-  disposePlayerKeys();
-  const { plugin, episodeUrl, title, bid, episode, road, src } = params;
-  const epNum = parseInt(episode || "1", 10);
-  const roadNum = parseInt(road || "0", 10);
-  $app.innerHTML = "";
-  renderNavRail("");
-  window.scrollTo(0, 0);
+class Player {
+  // root 为全屏元素，包含播放器与侧面板
+  constructor(page, root, hooks) {
+    this.root = root;
+    this.hooks = hooks;
+    this.config = playerConfig();
+    this.ready = false;       // 当前视频已可跳转
+    this.locked = false;
+    this.boosting = false;
+    this.scrub = null;        // 拖动中的目标位置（秒）
+    this.source = null;
+    this.hls = null;
+    this.recoveredAt = -Infinity;
+    this.danmakuTask = new AbortController();
 
-  const page = el("div", { class: "page" });
-  $app.append(appBar({ title: title || "播放", back: true, compact: true }), page);
-  const status = loadingNode("正在解析视频源，可能需要几秒…");
-  page.append(status);
+    this.video = el("video", { class: "player-video", playsinline: true, "webkit-playsinline": true, "x-webkit-airplay": "allow", preload: "auto" });
+    this.danmaku = new DanmakuLayer(this.video);
+    this.hud = createHud();
+    this.stage = el("div", { class: "player-stage" });
+    const surface = el("div", { class: "player-surface" });
+    this.node = el("div", { class: "player" },
+      this.video, this.danmaku.canvas, surface, el("div", { class: "player-buffering" }, spinner(40)),
+      el("div", { class: "player-shade is-top" }), el("div", { class: "player-shade is-bottom" }), this.hud.node,
+      this.buildLock(), this.buildTop(), this.buildBottom(), this.stage);
 
-  let data;
-  try {
-    data = await fetchJson("/api/resolve?plugin=" + encodeURIComponent(plugin) + "&episodeUrl=" + encodeURIComponent(episodeUrl));
-  } catch (e) {
-    status.remove();
-    page.append(errorState({ title: "解析失败", message: e.message, onRetry: () => renderPlayer(params) }));
-    return;
+    this.bindVideo();
+    bindSurface(this, surface);
+    bindShortcuts(page, this, hooks.onStep);
+    this.node.addEventListener("pointermove", (ev) => { if (ev.pointerType === "mouse") this.wake(); });
+    this.node.addEventListener("pointerdown", () => { if (this.awake) this.scheduleSleep(); });
+    this.node.addEventListener("wheel", (ev) => { ev.preventDefault(); this.setVolume(this.volume - ev.deltaY / 60, 2000); }, { passive: false });
+    this.setSpeed(this.config.speed);
+    this.setFit(this.config.fit);
+    this.syncDanmaku();
+    this.wake();
   }
-  status.remove();
-
-  // 布局：竖屏 / 窄屏时面板在视频下方；横屏宽屏时作为右侧侧栏（video_page_layout.dart）
-  const main = el("div", { class: "player-main" });
-  const panel = el("div", { class: "player-panel" });
-  page.append(el("div", { class: "player-layout" }, main, panel));
-  const seriesTitle = (title || "").split(" · ").slice(0, -1).join(" · ") || title || "";
-
-  const video = el("video", { controls: true, playsinline: true, "webkit-playsinline": true, preload: "metadata" });
-  const playerWrap = el("div", { class: "player-wrap" }, video);
-  main.append(playerWrap);
-
-  const errorNode = el("div", { class: "player-error" });
-  errorNode.style.display = "none";
-  main.append(errorNode);
-  const showError = (msg) => { errorNode.textContent = msg; errorNode.style.display = "block"; };
-
-  await attachStream(video, data, showError);
-  activeVideoEl = video;
-
-  // ====== 控件行：上一集 / 下一集 / 倍速 / 画面比例 / 重新解析 ======
-  const prevBtn = button("上一集", { icon: "skip_previous" });
-  const nextBtn = button("下一集", { icon: "skip_next" });
-  prevBtn.disabled = true;
-  nextBtn.disabled = true;
-
-  // 播放偏好（倍速 / 画面比例）记在 localStorage，下次进播放页沿用
-  let prefs = {};
-  try { prefs = JSON.parse(localStorage.getItem("playerPrefs") || "{}") || {}; } catch (_) {}
-  const savePrefs = (patch) => { Object.assign(prefs, patch); try { localStorage.setItem("playerPrefs", JSON.stringify(prefs)); } catch (_) {} };
-  const rateSelect = el("select", { class: "btn btn-tonal", "aria-label": "倍速" });
-  const initialRate = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0].includes(prefs.rate) ? prefs.rate : 1.0;
-  for (const r of [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]) {
-    const opt = el("option", { value: String(r) }, r === 1.0 ? "倍速 1x" : "倍速 " + r + "x");
-    if (r === initialRate) opt.setAttribute("selected", "");
-    rateSelect.append(opt);
+  dispose() {
+    clearTimeout(this.sleepTimer);
+    this.danmakuTask.abort();
+    this.release();
+    this.danmaku.dispose();
   }
-  const applyRate = () => {
-    const r = parseFloat(rateSelect.value);
-    if (!Number.isNaN(r)) { video.playbackRate = r; savePrefs({ rate: r }); }
-  };
-  rateSelect.addEventListener("change", applyRate);
-  if (initialRate !== 1.0) video.addEventListener("loadedmetadata", () => { video.playbackRate = initialRate; }, { once: true });
 
-  const fitSelect = el("select", { class: "btn btn-tonal", "aria-label": "画面比例" });
-  const initialFit = ["contain", "cover", "fill"].includes(prefs.fit) ? prefs.fit : "contain";
-  for (const f of [{ v: "contain", label: "画面 适应" }, { v: "cover", label: "画面 填充" }, { v: "fill", label: "画面 拉伸" }]) {
-    const opt = el("option", { value: f.v }, f.label);
-    if (f.v === initialFit) opt.setAttribute("selected", "");
-    fitSelect.append(opt);
-  }
-  video.style.objectFit = initialFit;
-  fitSelect.addEventListener("change", () => { video.style.objectFit = fitSelect.value; savePrefs({ fit: fitSelect.value }); });
-
-  const reload = button("重新解析", { variant: "text", icon: "refresh", onclick: () => renderPlayer(params) });
-  const controls = el("div", { class: "player-controls" }, prevBtn, nextBtn, rateSelect, fitSelect, reload);
-  if (pipSupported(video)) {
-    controls.append(button("画中画", { variant: "text", icon: "picture_in_picture", onclick: () => togglePictureInPicture(video) }));
-  }
-  main.append(controls);
-  bindPlayerKeys(video);
-
-  // 选集（roads + 上次观看）只拉一次：上一集/下一集 和 选集面板共用
-  const playCtx = { plugin, src, title: seriesTitle, bid };
-  const roadsPromise = plugin && src ? loadRoadsAndHistory(plugin, src, bid).catch(() => null) : Promise.resolve(null);
-  roadsPromise.then((info) => {
-    const currentRoad = info && info.roads[roadNum];
-    if (!currentRoad || !Array.isArray(currentRoad.episodes)) return;
-    const eps = currentRoad.episodes;
-    const idx = epNum - 1;
-    const goEp = (newIdx) => {
-      if (newIdx < 0 || newIdx >= eps.length) return;
-      go("/play", playEpisodeParams(playCtx, eps[newIdx], newIdx, roadNum));
-    };
-    if (idx > 0) { prevBtn.disabled = false; prevBtn.addEventListener("click", () => goEp(idx - 1)); }
-    if (idx < eps.length - 1) { nextBtn.disabled = false; nextBtn.addEventListener("click", () => goEp(idx + 1)); }
-  });
-
-  const typeLabel = data.streamType === "hls"
-    ? "HLS" + (nativeHlsSupported(video) ? "（原生）" : "（hls.js）")
-    : data.streamType === "mp4" ? "MP4" : "直链";
-  main.append(el("div", { class: "player-meta" }, "规则 " + data.pluginName + " · " + typeLabel + " · " + data.originalUrl));
-
-  video.addEventListener("error", () => {
-    showError("播放器报告错误。可能是源失效或浏览器不支持该格式。");
-  });
-
-  // ====== 弹幕：SettingsSection（开关 + 三个 slider tile） ======
-  const danmaku = new DanmakuLayer(video, playerWrap);
-  activeDanmaku = danmaku;
-
-  const sourceTile = tile({ icon: "unfold_more", title: "弹幕源", desc: "自动匹配", chevron: true, onclick: () => {
-    openDanmakuSourceSheet({ keyword: seriesTitle, onPick: async (pick) => {
-      danmakuDesc.textContent = "正在加载弹幕…";
-      try {
-        const dm = await fetchJson("/api/danmaku/episode?episodeId=" + encodeURIComponent(pick.episodeId));
-        danmaku.load(dm.items || []);
-        danmakuDesc.textContent = "共 " + danmaku.count + " 条";
-        sourceTile.querySelector(".tile-desc").textContent = pick.animeTitle + " · " + (pick.episodeTitle || "");
-        toast("已切换弹幕源，共 " + danmaku.count + " 条");
-      } catch (e) {
-        danmakuDesc.textContent = "弹幕加载失败";
-        toast("弹幕加载失败：" + e.message);
-      }
+  // ---- 构建控制层 ----
+  buildLock() {
+    const lock = iconBtn("lock_open", { label: "锁定面板", cls: "player-lock", onclick: () => {
+      this.locked = !this.locked;
+      this.node.classList.toggle("is-locked", this.locked);
+      setIcon(lock, this.locked ? "lock_outline" : "lock_open");
+      setHint(lock, this.locked ? "解锁面板" : "锁定面板");
+      this.wake();
     } });
-  } });
-  const danmakuSection = section({
-    title: "弹幕",
-    desc: "加载中…",
-    rows: [
-      splitRow(sourceTile),
-      splitRow(switchTile({ icon: "subtitles", title: "显示弹幕", checked: danmaku.config.enabled, onChange: (v) => danmaku.setConfig({ enabled: v }) })),
-      splitRow(sliderTile({ label: "字号", min: 14, max: 36, step: 1, value: danmaku.config.fontSize,
-        format: (v) => v + " px", onInput: (v) => danmaku.setConfig({ fontSize: v }) })),
-      splitRow(sliderTile({ label: "不透明度", min: 20, max: 100, step: 5, value: Math.round(danmaku.config.opacity * 100),
-        format: (v) => v + "%", onInput: (v) => danmaku.setConfig({ opacity: v / 100 }) })),
-      splitRow(sliderTile({ label: "滚动时长", min: 5, max: 20, step: 1, value: danmaku.config.speed,
-        format: (v) => v + " 秒", onInput: (v) => danmaku.setConfig({ speed: v }) })),
-    ],
-  });
-  const danmakuDesc = danmakuSection.querySelector(".section-desc");
+    return lock;
+  }
+  buildTop() {
+    const { bangumiId, onBack } = this.hooks;
+    this.title = el("div", { class: "player-title t-title-medium clamp-1" });
+    const seconds = el("span", {}, String(this.config.skip));
+    const skip = iconBtn("replay", { label: "快进，长按修改时间", cls: "player-skip", onclick: () => this.seekBy(this.config.skip) });
+    skip.append(seconds);
+    onLongPress(skip, () => editSkipSeconds(this.config.skip, (value) => {
+      seconds.textContent = this.config.skip = value;
+      setPref("playerPrefs", { ...pref("playerPrefs", {}), skip: value });
+    }));
+    this.danmakuButtons = [0, 1].map(() => iconBtn("danmaku_on", { onclick: () => this.toggleDanmaku() }));
+    this.danmakuButtons[0].classList.add("compact-only");
+    const more = iconBtn("more_vert", { label: "更多选项", onclick: () => openMenu(more, this.moreItems(), { align: "end" }) });
+    return el("div", { class: "player-bar is-top" },
+      iconBtn("arrow_back", { label: "返回", onclick: onBack }), this.title, skip,
+      pipSupported(this.video) && iconBtn("picture_in_picture", { label: "画中画", onclick: () => togglePip(this.video) }),
+      this.danmakuButtons[0],
+      bangumiId > 0 && collectButton(bangumiId, { iconOnly: true, menu: { align: "end" } }),
+      more);
+  }
+  buildBottom() {
+    const menuButton = (node, items) => { node.addEventListener("click", () => openMenu(node, items(), { align: "end", tall: true })); return node; };
+    this.progress = createProgress(this);
+    this.playBtn = iconBtn("play_arrow", { label: "播放", onclick: () => this.togglePlay() });
+    this.now = el("span", { class: "time-now" });
+    this.total = el("span", { class: "time-total" });
+    this.speedBtn = menuButton(button("倍速", { variant: "text", title: "倍速" }), () => this.speedItems());
+    this.fullscreenBtn = iconBtn("fullscreen", { label: "全屏", cls: "player-fullscreen", onclick: () => this.toggleFullscreen() });
+    this.playBtn.classList.add("player-play");
+    return el("div", { class: "player-bar is-bottom" },
+      this.progress, this.playBtn,
+      iconBtn("skip_next", { label: "下一集", cls: "player-next", onclick: () => this.hooks.onStep(1) }),
+      el("div", { class: "player-time tnum" }, this.now, el("span", { class: "time-gap" }, " / "), this.total),
+      el("div", { class: "player-tools" },
+        el("div", { class: "player-danmaku" }, this.danmakuButtons[1], iconBtn("danmaku_setting", { label: "弹幕设置", onclick: () => openDanmakuSettingsSheet(this.danmaku) })),
+        this.speedBtn,
+        menuButton(iconBtn("aspect_ratio", { label: "视频比例" }), () => this.fitItems()),
+        iconBtn("menu_open", { label: "选集面板", cls: "panel-toggle", onclick: this.hooks.onTogglePanel })),
+      this.fullscreenBtn);
+  }
+  speedItems() { return PLAY_SPEEDS.map((v) => ({ label: speedText(v), selected: v === this.video.defaultPlaybackRate, onclick: () => this.setSpeed(v) })); }
+  fitItems() { return VIDEO_FITS.map((f) => ({ label: f.label, selected: f.key === this.node.dataset.fit, onclick: () => this.setFit(f.key) })); }
+  moreItems() {
+    const compact = this.node.clientWidth < 600;
+    return [
+      compact && this.root.classList.contains("is-filled") && { label: "选集面板", onclick: this.hooks.onTogglePanel },
+      compact && { label: "视频比例", submenu: this.fitItems() },
+      compact && { label: "倍速", submenu: this.speedItems() },
+      { label: "弹幕切换", onclick: this.hooks.onPickDanmaku },
+      compact && { label: "弹幕设置", onclick: () => openDanmakuSettingsSheet(this.danmaku) },
+      { label: "视频详情", onclick: () => openVideoDetails(this) },
+      castSupported(this.video) && { label: "远程投屏", disabled: !this.ready, onclick: () => openCast(this.video) },
+      { label: "外部播放", disabled: !this.source, onclick: () => copyText(streamUrl(this.source), "播放地址已复制，可在外部播放器中打开") },
+    ].filter(Boolean);
+  }
 
-  // ====== 面板：选集 | 评论 | 弹幕（player_content_tabs.dart） ======
-  const panelTabs = el("div", { class: "tabs no-divider", role: "tablist" });
-  const panelBody = el("div", { class: "player-panel-body" });
-  panel.append(panelTabs, panelBody);
-  let panelTab = "episodes";
-  const panelNodes = {};
-  async function renderPanel() {
-    panelBody.innerHTML = "";
-    for (const k of Object.keys(panelNodes)) panelNodes[k].classList.toggle("is-active", k === panelTab);
-    if (panelTab === "danmaku") { panelBody.append(danmakuSection); return; }
-    if (panelTab === "comments") { panelBody.append(episodeCommentsPanel(bid, epNum)); return; }
-    panelBody.append(loadingNode("", "medium"));
-    const info = await roadsPromise;
-    if (panelTab !== "episodes") return;
-    panelBody.innerHTML = "";
-    if (!info || !info.roads.length) { panelBody.append(emptyState({ icon: "live_tv", title: "没有可用的播放列表", compact: true })); return; }
-    panelBody.append(episodePanel({
-      plugin, src, title: seriesTitle, bid, roads: info.roads, lastWatched: info.lastWatched,
-      activeRoadIdx: roadNum, currentRoad: roadNum, currentEpisode: epNum,
+  // ---- 视频 ----
+  bindVideo() {
+    const { video } = this;
+    const on = (types, handler) => types.split(" ").forEach((type) => video.addEventListener(type, handler));
+    on("play pause", () => this.syncPlayBtn());
+    on("timeupdate progress durationchange seeked", () => this.renderTime());
+    on("waiting seeking", () => this.node.classList.add("is-buffering"));
+    on("playing canplay seeked", () => this.node.classList.remove("is-buffering"));
+    on("pause", this.hooks.report);
+    on("ended", () => { if (this.config.autoNext) this.hooks.onEnded(); });
+    on("error", () => { if (video.getAttribute("src")) this.recover(); });
+  }
+  // 换集：清空上一集的画面与弹幕，等待新的地址
+  reset(title) {
+    this.title.textContent = title;
+    this.release();
+    this.danmaku.load([]);
+    this.renderTime();
+    this.showLoading("视频资源解析中");
+  }
+  // iOS 的解码管线不随元素移除而释放，必须摘除 src 再 load()
+  release() {
+    this.ready = false;
+    this.source = null;
+    this.node.classList.remove("is-buffering");
+    if (this.hls) this.hls.destroy();
+    this.hls = null;
+    this.video.pause();
+    this.video.removeAttribute("src");
+    this.video.load();
+    this.syncPlayBtn();   // load() 会取消尚未派发的 pause 事件
+  }
+  async start(source, startAt, signal) {
+    const { video } = this;
+    this.source = source;
+    this.showLoading("视频资源解析成功, 播放器加载中");
+    video.addEventListener("loadedmetadata", () => {
+      this.ready = true;
+      this.stage.hidden = true;
+      this.wake();
+      if (!startAt || startAt > video.duration - 5) return;
+      video.currentTime = startAt;
+      toast("已从 " + clock(startAt) + " 继续播放");
+    }, { once: true, signal });
+    const hls = await attachStream(video, source, signal, {
+      onMediaError: () => this.recover(), onFatal: () => this.fail("视频流加载失败，请重试或切换播放线路。"),
+    });
+    if (signal.aborted) return;
+    this.hls = hls;
+    // 浏览器拦截自动播放时露出控制层，由用户点按开始
+    video.play().catch((e) => { if (e.name === "NotAllowedError" && !signal.aborted) { this.stage.hidden = true; this.wake(); } });
+  }
+  // 播放途中解码出错先重建媒体管线；尚未起播或刚重建过又出错，说明这个来源无法播放
+  recover() {
+    const now = performance.now();
+    if (!this.hls || !this.ready || now - this.recoveredAt < RECOVER_INTERVAL) {
+      this.fail("视频无法播放，可能是来源失效或浏览器不支持该格式。");
+      return;
+    }
+    this.recoveredAt = now;
+    const { paused } = this.video;
+    this.hls.recoverMediaError();
+    if (!paused) this.togglePlay();
+  }
+  showStage(content) {
+    const { onBack, onRetry, onTogglePanel } = this.hooks;
+    this.stage.hidden = false;
+    this.stage.replaceChildren(
+      el("div", { class: "player-bar is-top" },
+        iconBtn("arrow_back", { label: "返回", onclick: onBack }), el("div", { class: "player-title" }),
+        iconBtn("refresh", { label: "重试", onclick: onRetry }), iconBtn("menu_open", { label: "选集面板", cls: "panel-toggle", onclick: onTogglePanel })),
+      content);
+  }
+  showLoading(text) { this.showStage(el("div", { class: "player-loading" }, loader(48), text)); }
+  fail(message) {
+    this.hooks.report();   // 重试时从出错的位置继续
+    this.release();
+    this.showStage(errorState({ icon: "videocam_off", title: "暂时无法播放", message, compact: true, onRetry: this.hooks.onRetry }));
+  }
+
+  // ---- 播放控制 ----
+  syncPlayBtn() {
+    const { paused } = this.video;
+    setIcon(this.playBtn, paused ? "play_arrow" : "pause");
+    setHint(this.playBtn, paused ? "播放" : "暂停");
+  }
+  get duration() { return Number.isFinite(this.video.duration) ? this.video.duration : 0; }
+  get position() { return this.scrub == null ? this.video.currentTime : this.scrub; }
+  get volume() { return this.video.muted ? 0 : this.video.volume * 100; }
+  togglePlay() {
+    if (this.video.paused) this.video.play().catch(() => {});
+    else this.video.pause();
+  }
+  seekBy(seconds) {
+    if (this.ready) this.video.currentTime = clamp(this.video.currentTime + seconds, 0, this.duration || Infinity);
+  }
+  scrubTo(seconds) {
+    this.scrub = clamp(seconds, 0, this.duration);
+    this.renderTime();
+  }
+  endScrub(cancelled) {
+    if (!cancelled && this.scrub != null) this.video.currentTime = this.scrub;
+    this.scrub = null;
+    this.renderTime();
+    this.scheduleSleep();
+  }
+  setSpeed(speed) {
+    this.video.defaultPlaybackRate = this.video.playbackRate = speed;
+    setLabel(this.speedBtn, speed === 1 ? "倍速" : speedText(speed));
+  }
+  stepSpeed(step) {
+    const next = PLAY_SPEEDS[PLAY_SPEEDS.indexOf(this.video.defaultPlaybackRate) + step];
+    if (next) this.setSpeed(next);
+    else toast(step > 0 ? "已达倍速上限" : "已达倍速下限");
+  }
+  boost(on) {
+    if (on === this.boosting || (on && !this.ready)) return;
+    this.boosting = on;
+    this.video.playbackRate = on ? this.config.holdSpeed : this.video.defaultPlaybackRate;
+    if (on) this.hud.speed(this.config.holdSpeed);
+    else this.hud.hide();
+  }
+  // iOS 不允许网页调节音量，设置无效时不显示反馈
+  setVolume(value, hideDelay) {
+    const volume = clamp(value, 0, 100) / 100;
+    this.video.muted = false;
+    this.video.volume = volume;
+    if (Math.abs(this.video.volume - volume) < 0.01) this.showVolume(hideDelay);
+  }
+  toggleMute() {
+    this.video.muted = !this.video.muted;
+    this.showVolume(1000);
+  }
+  showVolume(hideDelay) {
+    this.hud.volume(this.volume);
+    this.hud.hide(hideDelay);
+  }
+  setFit(key) { this.node.dataset.fit = key; }
+  async toggleFullscreen() {
+    const { video, root } = this;
+    if (document.fullscreenElement) { document.exitFullscreen(); return; }
+    // iPhone 只支持视频元素自身全屏
+    if (!root.requestFullscreen) { if (video.webkitEnterFullscreen) video.webkitEnterFullscreen(); return; }
+    try {
+      await root.requestFullscreen();
+      if (isCoarse() && video.videoWidth > video.videoHeight) await screen.orientation.lock("landscape");
+    } catch (_) { /* 不支持锁定方向时保持当前方向 */ }
+  }
+  syncFullscreen() {
+    const full = !!document.fullscreenElement;
+    setIcon(this.fullscreenBtn, full ? "fullscreen_exit" : "fullscreen");
+    setHint(this.fullscreenBtn, full ? "退出全屏" : "全屏");
+  }
+
+  // ---- 弹幕 ----
+  // 返回弹幕条数；被后续加载取代时返回 null
+  async loadDanmaku(url) {
+    this.danmakuTask.abort();
+    const { signal } = this.danmakuTask = new AbortController();
+    this.syncDanmaku(true);
+    try {
+      const { items } = await fetchJson(url, { signal });
+      if (signal.aborted) return null;
+      this.danmaku.load(items);
+      return items.length;
+    } catch (e) {
+      if (signal.aborted) return null;
+      throw e;
+    } finally {
+      if (!signal.aborted) this.syncDanmaku(false);
+    }
+  }
+  toggleDanmaku() {
+    const enabled = !this.danmaku.config.enabled;
+    if (enabled && !this.danmaku.source.length) { this.hooks.onPickDanmaku(); return; }
+    this.danmaku.update({ enabled });
+    this.syncDanmaku(false);
+  }
+  syncDanmaku(busy) {
+    const { enabled } = this.danmaku.config;
+    for (const node of this.danmakuButtons) {
+      node.disabled = !!busy;
+      setHint(node, busy ? "弹幕加载中..." : enabled ? "关闭弹幕" : "打开弹幕");
+      node.replaceChildren(busy ? spinner(24) : iconNode(enabled ? "danmaku_on" : "danmaku_off"));
+    }
+  }
+
+  // ---- 控制层显隐 ----
+  get awake() { return this.node.classList.contains("is-awake"); }
+  wake() {
+    this.node.classList.add("is-awake");
+    this.scheduleSleep();
+  }
+  scheduleSleep() {
+    clearTimeout(this.sleepTimer);
+    this.sleepTimer = setTimeout(() => { if (this.isHeld()) this.scheduleSleep(); else this.sleep(); }, this.config.linger * 1000);
+  }
+  sleep() {
+    clearTimeout(this.sleepTimer);
+    this.node.classList.remove("is-awake");
+  }
+  // 拖动进度、打开浮层或鼠标停在控制栏上时保持显示
+  isHeld() {
+    return this.scrub != null || !!document.querySelector(".menu, .scrim:not(.is-closing)")
+      || (!isCoarse() && !!this.node.querySelector(".player-bar:hover"));
+  }
+  renderTime() {
+    const { video, duration, position } = this;
+    const { buffered } = video;
+    let end = 0;
+    for (let i = 0; i < buffered.length; i++) if (buffered.start(i) <= video.currentTime) end = buffered.end(i);
+    this.now.textContent = clock(position);
+    this.total.textContent = clock(duration);
+    this.progress.style.setProperty("--pos", duration ? position / duration : 0);
+    this.progress.style.setProperty("--buffer", duration ? end / duration : 0);
+    this.progress.setAttribute("aria-valuenow", duration ? Math.round(position / duration * 100) : 0);
+    this.progress.setAttribute("aria-valuetext", clock(position) + " / " + clock(duration));
+  }
+}
+
+const streamUrl = (source) => new URL(source.playUrl, location.href).href;
+
+function openVideoDetails(player) {
+  const { video, source, hls } = player;
+  const bitrate = hls && hls.levels[hls.currentLevel] && hls.levels[hls.currentLevel].bitrate;
+  const metric = (label, value) => el("div", {}, el("div", { class: "t-label-medium c-variant" }, label), el("div", { class: "metric-value t-title-medium" }, value || "—"));
+  const field = (label, value) => settingTile({
+    title: label, desc: el("span", { class: "clamp-2" }, value || "尚未获取"), trailing: value && iconNode("content_copy", 18), onclick: value && (() => copyText(value, "已复制到剪贴板")),
+  });
+  openSheet({ title: "播放信息", height: "86%" }, (body) => body.append(
+    section({ title: "画面与声音", body: el("div", {},
+      el("div", { class: "t-headline-small" }, video.videoWidth ? video.videoWidth + " × " + video.videoHeight : "等待画面"),
+      el("div", { class: "field-grid video-metrics" },
+        metric("封装格式", source && (isHlsSource(source) ? "HLS" : source.streamType === "mp4" ? "MP4" : "直链")),
+        metric("码率", bitrate && Math.round(bitrate / 1000) + " kbps"))) }),
+    section({ title: "媒体", rows: [
+      field("播放来源", source && source.pluginName),
+      field("媒体地址", source && source.originalUrl),
+      field("播放地址", source && streamUrl(source)),
+    ] })));
+}
+
+// ============================================================
+// 选集面板
+// ============================================================
+// 集名按显示宽度估算：中日韩字符约为西文的 1.6 倍；短集名用网格，长集名用列表
+const labelUnits = (text) => [...text].reduce((sum, c) => sum + (c.codePointAt(0) >= 0x2e80 ? 1.6 : 1), 0);
+const episodeName = (episode, index) => episode.name.trim() || "第" + (index + 1) + "集";
+
+function episodePanel(title, onPick) {
+  const head = el("div", { class: "episodes-head" }, el("h2", { class: "episodes-title t-title-large w700 clamp-2" }, title || "剧集列表"));
+  const count = el("span", { class: "episodes-count t-label-large w600 c-variant tnum" });
+  const locate = iconBtn("my_location", { label: "定位当前集", tone: "surface", onclick: reveal });
+  const layoutBtn = iconBtn("view_list", { tone: "surface", onclick: () => { layout = isGrid() ? "list" : "grid"; render(); } });
+  const strip = el("div", { class: "range-strip" });
+  const tools = el("div", { class: "episodes-tools" }, el("div", { class: "episodes-toolbar" }, count, locate, layoutBtn), strip);
+  const list = el("div", { class: "episodes-list" });
+  const node = el("div", { class: "player-pane" }, head, tools, list);
+  node.addEventListener("scroll", () => tools.classList.toggle("is-stuck", node.scrollTop > head.offsetHeight), { passive: true });
+
+  let roads = [];
+  let current = { road: 0, index: 0 };
+  let road = 0;
+  let range = 0;
+  let layout = "";   // 手动选择的视图；为空时按集名长度决定
+
+  const roadName = (i) => roads[i].name.trim() || "线路 " + (i + 1);
+  const chunkSize = () => roads[road].episodes.length > 300 ? 100 : 50;
+  const hasRanges = () => roads[road].episodes.length > 50;
+  const rangeOf = (index) => hasRanges() ? Math.floor(index / chunkSize()) : 0;
+  const typicalUnits = () => {
+    const units = roads[road].episodes.slice(0, 60).map((episode, i) => labelUnits(episodeName(episode, i))).sort((a, b) => a - b);
+    return units[Math.floor(units.length * 0.75)] || 0;
+  };
+  const isGrid = () => layout ? layout === "grid" : typicalUnits() <= 10.5;
+  const show = (nextRoad, nextRange) => {
+    road = nextRoad;
+    range = nextRange;
+    render();
+    node.scrollTop = 0;
+  };
+
+  function openRoads() {
+    openSheet({ title: "选择播放线路", desc: "共 " + roads.length + " 条线路", height: "72%" }, (body, close) => body.append(splitList(roads.map((it, i) => optionRow({
+      badge: pad2(i + 1), title: roadName(i), subtitle: it.episodes.length + " 集", selected: i === road, check: true,
+      onclick: () => { close(); if (i !== road) { road = i; show(i, i === current.road ? rangeOf(current.index) : 0); } },
+    })))));
+  }
+  function rangePill(i) {
+    const size = chunkSize();
+    const active = i === range;
+    return el("button", { class: classes("range-pill sl t-label-medium tnum", active && "is-selected"), type: "button", onclick: () => show(road, i) },
+      road === current.road && !active && i === rangeOf(current.index) && el("span", { class: "range-dot" }),
+      i * size + 1 + "–" + Math.min((i + 1) * size, roads[road].episodes.length));
+  }
+  function episodeNode(episode, index, grid) {
+    const selected = road === current.road && index === current.index;
+    const name = episodeName(episode, index);
+    const onclick = () => onPick(road, index);
+    return grid
+      ? el("button", { class: classes("episode-tile sl", selected && "is-selected"), type: "button", "aria-current": selected ? "true" : null, onclick }, el("span", { class: "clamp-2" }, name))
+      : optionRow({ badge: pad2(index + 1), title: name, selected, onclick });
+  }
+  function render() {
+    const { episodes } = roads[road];
+    const grid = isGrid();
+    const start = hasRanges() ? range * chunkSize() : 0;
+    const shown = episodes.slice(start, hasRanges() ? start + chunkSize() : undefined).map((episode, i) => episodeNode(episode, start + i, grid));
+    head.replaceChildren(head.firstChild, ...(roads.length > 1
+      ? [selectorCard({ icon: "alt_route", title: roadName(road), subtitle: "播放线路 · 共 " + roads.length + " 条", onclick: openRoads })] : []));
+    count.textContent = "共 " + episodes.length + " 集";
+    tools.hidden = false;
+    layoutBtn.hidden = !episodes.length;
+    setHint(layoutBtn, grid ? "切换为列表视图" : "切换为网格视图");
+    setIcon(layoutBtn, grid ? "view_list" : "grid_view");
+    strip.replaceChildren(...(hasRanges() ? Array.from({ length: Math.ceil(episodes.length / chunkSize()) }, (_, i) => rangePill(i)) : []));
+    const pill = strip.children[range];
+    if (pill) strip.scrollLeft = pill.offsetLeft - strip.clientWidth / 4;
+    if (!shown.length) list.replaceChildren(emptyState({ icon: "video_library", title: "这条线路暂无剧集", compact: true }));
+    else list.replaceChildren(grid ? el("div", { class: classes("episode-grid", typicalUnits() > 7.5 && "is-wide") }, shown) : splitList(shown));
+  }
+  // 切回当前线路与分段，并在被遮住时滚动到当前集
+  function reveal() {
+    if (!roads[current.road]) return;
+    if (road !== current.road || range !== rangeOf(current.index)) {
+      road = current.road;
+      range = rangeOf(current.index);
+      render();
+    }
+    const active = list.querySelector(".is-selected");
+    if (!active) return;
+    const box = active.getBoundingClientRect();
+    const top = tools.getBoundingClientRect().bottom;
+    if (box.top < top || box.bottom > node.getBoundingClientRect().bottom) node.scrollTop += box.top - top - 8;
+  }
+  const showState = (content) => { tools.hidden = true; list.replaceChildren(content); };
+
+  showState(loadingNode(40));
+  return {
+    node, reveal, showState,
+    setRoads(value) {
+      roads = value;
+      road = roads[current.road] ? current.road : 0;
+      range = rangeOf(current.index);
+      render();
+      reveal();
+    },
+    select(nextRoad, index) {
+      const following = road === current.road;
+      current = { road: nextRoad, index };
+      if (!roads.length) return;
+      if (following) { road = nextRoad; range = rangeOf(index); }
+      render();
+    },
+  };
+}
+
+// ============================================================
+// 评论面板：默认跟随播放中的集，也可单独切换讨论分集
+// ============================================================
+const EPISODE_TYPES = ["正片", "SP", "OP", "ED"];
+const episodeTypeName = (type) => EPISODE_TYPES[type] || "其他";
+const episodeBadge = (episode) => (episode.type ? episodeTypeName(episode.type) : "EP") + " " + episode.episode;
+const episodeTitle = (episode) => episode.nameCn || episode.name || "第 " + episode.episode + " 集";
+
+function commentsPanel(bid) {
+  const selector = el("div", {});
+  const count = el("span", { class: "comments-count t-label-medium w700 c-variant tnum" });
+  const orders = connectedGroup([{ value: false, label: "最新" }, { value: true, label: "最早" }], false, setOrder, { shrink: true, cls: "comments-orders" });
+  const orderBtn = iconBtn("arrow_downward", { label: "最新优先，切换为最早优先", tone: "surface", cls: "comments-order", onclick: () => { orders.select(!ascending); setOrder(!ascending); } });
+  const refresh = refreshButton("刷新评论", () => load(true));
+  const list = el("div", { class: "comments-list" });
+  const node = el("div", { class: "player-pane" },
+    el("div", { class: "comments-head" }, selector,
+      el("div", { class: "comments-bar" }, el("span", { class: "t-title-medium w700" }, "讨论"), count, el("span", { class: "tile-body" }), orders, orderBtn, refresh)),
+    list);
+
+  let number = 0;       // 讨论中的分集在条目分集列表里的序号，从 1 开始
+  let loaded = 0;       // 已加载的序号
+  let info = null;
+  let threads = [];
+  let ascending = false;
+  let turn = 0;
+
+  function setOrder(value) {
+    ascending = value;
+    setIcon(orderBtn, ascending ? "arrow_upward" : "arrow_downward");
+    setHint(orderBtn, ascending ? "最早优先，切换为最新优先" : "最新优先，切换为最早优先");
+    renderThreads();
+  }
+  function renderHead() {
+    const episode = info || { type: 0, episode: number, name: "", nameCn: "" };
+    const title = episodeTitle(episode);
+    selector.replaceChildren(selectorCard({
+      badge: episodeBadge(episode), title, subtitle: episode.name !== title ? episode.name : "", onclick: openEpisodes,
     }));
   }
-  for (const t of [{ key: "episodes", label: "选集" }, { key: "comments", label: "评论" }, { key: "danmaku", label: "弹幕" }]) {
-    const node = el("button", { class: "tab sl" + (t.key === panelTab ? " is-active" : ""), type: "button", role: "tab" }, t.label);
-    node.addEventListener("click", () => { panelTab = t.key; renderPanel(); });
-    panelNodes[t.key] = node;
-    panelTabs.append(node);
-  }
-  renderPanel();
-
-  if (bid && episode) {
-    try {
-      const dm = await fetchJson("/api/danmaku?bangumiId=" + encodeURIComponent(bid) + "&episode=" + encodeURIComponent(episode));
-      danmaku.load(dm.items || []);
-      danmakuDesc.textContent = "共 " + danmaku.count + " 条";
-      if (!danmaku.count) sourceTile.querySelector(".tile-desc").textContent = "自动匹配未找到弹幕，可手动选择";
-    } catch (e) {
-      danmakuDesc.textContent = "弹幕加载失败";
+  function renderThreads(failed) {
+    count.textContent = failed && !threads.length ? "" : threads.length;
+    if (!threads.length) {
+      list.replaceChildren(failed
+        ? errorState({ icon: "cloud_off", title: "评论暂时未能加载", message: "请检查网络连接后重试", compact: true, onRetry: () => load(true) })
+        : emptyState({ icon: "forum_outline", title: "本集还没有讨论", compact: true, actions: [button("切换分集", { icon: "swap_horiz", onclick: openEpisodes })] }));
+      return;
     }
-  } else {
-    danmakuDesc.textContent = "需从番剧详情页打开才能加载弹幕";
-    sourceTile.querySelector(".tile-desc").textContent = "可手动选择弹幕源";
+    const sorted = [...threads].sort((a, b) => ascending ? a.createdAt - b.createdAt : b.createdAt - a.createdAt);
+    list.replaceChildren(
+      ...(failed ? [el("div", { class: "refresh-failed bg-error" }, iconNode("cloud_off", 18), el("span", { class: "tile-body t-body-small w500" }, "刷新失败，已保留当前讨论"), button("重试", { variant: "text", onclick: () => load(true) }))] : []),
+      ...sorted.map(threadCard),
+      el("div", { class: "comments-foot t-label-small c-variant tnum" }, "共 " + threads.length + " 条讨论 · 来自 Bangumi"));
   }
-
-  // ====== 进度同步 ======
-  if (bid && episode && plugin) {
+  async function load(refreshing) {
+    const current = ++turn;
+    loaded = number;
+    if (!refreshing) { threads = []; info = null; }
+    renderHead();
+    refresh.setBusy(true);
+    if (!threads.length) {
+      count.textContent = "";
+      list.replaceChildren(...Array.from({ length: 4 }, threadBone));
+    }
+    let failed = false;
     try {
-      const h = await fetchJson("/api/history?bangumiId=" + encodeURIComponent(bid) + "&pluginName=" + encodeURIComponent(plugin));
-      const prog = h.history && h.history.progresses && h.history.progresses[String(epNum)];
-      if (prog && prog.progressMs > 5000) {
-        const seekTo = prog.progressMs / 1000;
-        const doSeek = () => {
-          if (Math.abs((video.currentTime || 0) - seekTo) > 2) {
-            try { video.currentTime = seekTo; } catch (_) {}
-          }
-        };
-        if (video.readyState >= 1) doSeek();
-        else video.addEventListener("loadedmetadata", doSeek, { once: true });
-        toast("已从 " + formatPosition(prog.progressMs) + " 继续播放");
-      }
-    } catch (_) {}
-
-    const epName = (title || "").split(" · ").pop() || "";
-    const send = () => {
-      const t = video.currentTime || 0;
-      if (t < 5) return;
-      reportProgress({
-        bangumiId: parseInt(bid, 10),
-        pluginName: plugin,
-        episode: epNum,
-        road: roadNum,
-        progressMs: Math.floor(t * 1000),
-        // KazumiWeb 契约：lastSrc = 本集地址（历史直达续播），src = 详情页地址（恢复上一集/下一集）
-        lastSrc: episodeUrl,
-        episodeName: epName,
-        deviceId: getDeviceId(),
-        src: src || "",
-      });
-    };
-    activeProgressTimer = setInterval(send, 5000);
-    video.addEventListener("pause", send);
-    window.addEventListener("pagehide", send, { once: true });
+      const data = await fetchJson("/api/bangumi/" + bid + "/episode-comments?episode=" + number);
+      if (current !== turn) return;
+      info = data.episode;
+      threads = data.items;
+      renderHead();
+    } catch (_) {
+      if (current !== turn) return;
+      failed = true;
+    }
+    refresh.setBusy(false);
+    renderThreads(failed);
   }
+  const show = () => { if (loaded !== number) load(); };
+  function follow(next) {
+    number = next;
+    loaded = 0;
+    if (!node.hidden) show();
+  }
+
+  function openEpisodes() {
+    openSheet({ title: "选择讨论分集", height: "78%", cls: "is-fixed" }, async (body, close, ctl) => {
+      body.append(loadingNode(40));
+      let items = [];
+      try { items = (await fetchJson("/api/bangumi/" + bid + "/episodes")).items; } catch (_) { /* 按空列表提示 */ }
+      if (!items.length) { body.replaceChildren(emptyState({ icon: "forum_outline", title: "未找到分集列表", compact: true })); return; }
+      const entries = items.map((episode, i) => ({ episode, number: i + 1, type: episodeTypeName(episode.type) }));
+      const types = [...new Set(entries.map((it) => it.type))];
+      const render = (type) => body.replaceChildren(splitList(entries.filter((it) => !type || it.type === type).map((it) => optionRow({
+        badge: episodeBadge(it.episode), title: episodeTitle(it.episode), subtitle: it.episode.nameCn && it.episode.name,
+        selected: it.number === number, check: true, onclick: () => { close(); if (it.number !== number) follow(it.number); },
+      }))));
+      ctl.setDesc("共 " + items.length + " 集");
+      if (types.length > 1) ctl.pinned.append(connectedGroup([{ value: "", label: "全部" }, ...types.map((type) => ({ value: type, label: type }))], "", render));
+      render("");
+      const active = body.querySelector(".is-selected");
+      if (active) active.scrollIntoView({ block: "center" });
+    });
+  }
+  return { node, follow, show };
 }
-
-// 离开播放页时销毁 hls.js + 弹幕 + 进度上报
-window.addEventListener("hashchange", () => {
-  const { path } = parseRoute();
-  if (path !== "/play") {
-    disposeHls();
-    disposeDanmaku();
-    disposeProgressReporter();
-  }
-});
 
 // ============================================================
-// 弹幕源切换（danmaku_source_sheet.dart）：选择弹幕源 → 选择番剧 → 选择分集
+// 播放页：横屏或全屏时播放器铺满窗口，选集与评论在右侧浮层；竖屏时在播放器下方
 // ============================================================
-function danmakuSearchHistory() {
-  try { const a = JSON.parse(localStorage.getItem("danmakuSearchHistory") || "[]"); return Array.isArray(a) ? a : []; } catch (_) { return []; }
-}
-function pushDanmakuSearchHistory(kw) {
-  const arr = danmakuSearchHistory().filter((x) => x !== kw);
-  arr.unshift(kw);
-  try { localStorage.setItem("danmakuSearchHistory", JSON.stringify(arr.slice(0, 5))); } catch (_) {}
-}
-// opts: { keyword, onPick({ episodeId, animeTitle, episodeTitle }) }
-function openDanmakuSourceSheet(opts) {
-  let step = 0;           // 0 搜索 1 番剧 2 分集
-  let keyword = opts.keyword || "";
-  let animes = [];
-  let anime = null;
-  let episodes = [];
-  openSheet({ title: "选择弹幕源", compact: true }, (body, close, ctl) => {
-    const backBtn = iconBtn("arrow_back", { label: "返回" });
-    backBtn.style.display = "none";
-    ctl.sheet.querySelector(".sheet-header").prepend(backBtn);
-    backBtn.addEventListener("click", () => { step = Math.max(0, step - 1); render(); });
-    const progress = el("div", { class: "step-bar" }, el("span", {}), el("span", {}), el("span", {}));
-    const content = el("div", {});
-    body.append(progress, content);
+const PROGRESS_INTERVAL = 5000;
 
-    function setHeader() {
-      ctl.setTitle(["选择弹幕源", "选择番剧", "选择分集"][step]);
-      ctl.setDesc(step === 0 ? "" : step === 1 ? keyword : (anime ? anime.animeTitle : ""));
-      backBtn.style.display = step > 0 ? "" : "none";
-      [...progress.children].forEach((seg, i) => {
-        seg.className = i < step ? "is-done" : i === step ? "is-current" : "";
-      });
-    }
-    async function doSearch(kw) {
-      keyword = kw;
-      pushDanmakuSearchHistory(kw);
-      step = 1;
-      render();
-      content.innerHTML = "";
-      content.append(loadingNode("正在检索弹幕源", "medium"));
-      try {
-        const data = await fetchJson("/api/danmaku/search?keyword=" + encodeURIComponent(kw));
-        animes = data.items || [];
-      } catch (e) {
-        content.innerHTML = "";
-        content.append(errorState({ title: "弹幕源检索失败", message: e.message, compact: true, onRetry: () => doSearch(kw),
-          actions: [button("返回搜索", { onclick: () => { step = 0; render(); } })] }));
-        return;
-      }
-      if (step === 1) render();
-    }
-    async function pickAnime(a) {
-      anime = a;
-      step = 2;
-      render();
-      content.innerHTML = "";
-      content.append(loadingNode("正在获取分集", "medium"));
-      try {
-        const data = await fetchJson("/api/danmaku/episodes?animeId=" + encodeURIComponent(a.animeId));
-        episodes = data.items || [];
-      } catch (e) {
-        content.innerHTML = "";
-        content.append(errorState({ title: "获取分集失败", message: e.message, compact: true, onRetry: () => pickAnime(a),
-          actions: [button("返回番剧", { onclick: () => { step = 1; render(); } })] }));
-        return;
-      }
-      if (step === 2) render();
-    }
+function renderPlayer(page, params) {
+  const base = { plugin: params.plugin, src: params.src, bid: Number(params.bid) || 0, title: params.title || "" };
+  let current = { road: Number(params.road) || 0, index: (Number(params.episode) || 1) - 1, url: params.episodeUrl, name: params.name || "" };
+  let roads = [];
+  let task = new AbortController();
+  const lifetime = new AbortController();
 
-    function renderSearch() {
-      const input = el("input", { class: "text-field", type: "search", placeholder: "番剧名称", autocomplete: "off" });
-      input.value = keyword;
-      const submit = () => { const v = input.value.trim(); if (v) doSearch(v); };
-      input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); submit(); } });
-      content.append(el("div", { class: "field-row", style: "margin-top:0" }, iconSvg("search"), input));
-      const recent = danmakuSearchHistory();
-      if (recent.length) {
-        content.append(el("div", { class: "field-label" }, "最近搜索"),
-          el("div", { class: "chips", style: "margin-top:8px" }, ...recent.map((kw) =>
-            el("button", { class: "chip sl", type: "button", onclick: () => doSearch(kw) }, iconSvg("history"), kw))));
-      }
-      content.append(el("div", { class: "sheet-actions", style: "padding:20px 0 0" },
-        button("取消", { variant: "text", onclick: close }),
-        button("搜索", { variant: "filled", icon: "search", onclick: submit })));
-      setTimeout(() => { try { input.focus(); } catch (_) {} }, 30);
-    }
-    function renderAnimes() {
-      if (!animes.length) {
-        content.append(emptyState({ icon: "search_off", title: "没有找到匹配的番剧", compact: true, actions: [button("返回搜索", { onclick: () => { step = 0; render(); } })] }));
-        return;
-      }
-      content.append(splitList(animes.map((a) => splitRow(
-        tile({ title: a.animeTitle, desc: a.typeDescription || (a.episodeCount ? a.episodeCount + " 集" : ""), chevron: true }),
-        { onclick: () => pickAnime(a) })), { tight: true }));
-    }
-    function renderEpisodes() {
-      if (!episodes.length) {
-        content.append(emptyState({ icon: "subtitles", title: "这部番剧没有分集弹幕", compact: true, actions: [button("返回番剧", { onclick: () => { step = 1; render(); } })] }));
-        return;
-      }
-      let filter = "";
-      let range = null;   // [start, end] 1-based inclusive
-      const total = episodes.length;
-      const listNode = el("div", {});
-      const countNode = el("div", { class: "t-label-large c-variant", style: "padding:12px 4px 4px" });
-      const rows = () => {
-        let list = episodes.map((e, i) => ({ e, n: i + 1 }));
-        if (range) list = list.filter((x) => x.n >= range[0] && x.n <= range[1]);
-        if (filter) list = list.filter((x) => (x.e.episodeTitle || "").toLowerCase().includes(filter) || String(x.n) === filter);
-        return list;
-      };
-      const renderList = () => {
-        listNode.innerHTML = "";
-        const list = rows();
-        countNode.textContent = list.length === total ? "共 " + total + " 集" : "显示 " + list.length + " 集，共 " + total + " 集";
-        if (!list.length) { listNode.append(emptyState({ icon: "search_off", title: "没有匹配的分集", compact: true })); return; }
-        listNode.append(splitList(list.map(({ e, n }) => splitRow(
-          el("div", { class: "ep-row dm-ep-row" }, el("div", { class: "body" }, el("div", { class: "name" }, e.episodeTitle || ("第 " + n + " 话"))), iconSvg("chevron_right")),
-          { onclick: () => { close(); opts.onPick({ episodeId: e.episodeId, animeTitle: anime.animeTitle, episodeTitle: e.episodeTitle }); } })), { tight: true, r20: true }));
-      };
-      if (total > 25) {
-        const f = el("input", { class: "text-field", type: "search", placeholder: "标题或集号", autocomplete: "off" });
-        f.addEventListener("input", () => { filter = f.value.trim().toLowerCase(); renderList(); });
-        const toolbar = el("div", { class: "field-row", style: "margin-top:0" }, f);
-        if (total > 100) {
-          const jump = el("input", { class: "text-field dm-jump", type: "number", placeholder: "集号", min: "1", max: String(total) });
-          jump.addEventListener("keydown", (ev) => {
-            if (ev.key !== "Enter") return;
-            const n = parseInt(jump.value, 10);
-            if (!n || n < 1 || n > total) { toast("集号范围：1–" + total); return; }
-            close();
-            const e = episodes[n - 1];
-            opts.onPick({ episodeId: e.episodeId, animeTitle: anime.animeTitle, episodeTitle: e.episodeTitle });
-          });
-          toolbar.append(jump);
-          const chips = el("div", { class: "chips", style: "margin-top:8px" });
-          const ranges = [null];
-          for (let s = 1; s <= total; s += 100) ranges.push([s, Math.min(s + 99, total)]);
-          const renderChips = () => {
-            chips.innerHTML = "";
-            for (const r of ranges) {
-              const sel = (r === null && range === null) || (r && range && r[0] === range[0]);
-              chips.append(filterChip(r ? r[0] + "-" + r[1] : "全部", sel, () => { range = r; renderChips(); renderList(); }));
-            }
-          };
-          renderChips();
-          content.append(toolbar, chips);
-        } else {
-          content.append(toolbar);
-        }
-      }
-      content.append(countNode, listNode);
-      renderList();
-    }
-    function render() {
-      setHeader();
-      content.innerHTML = "";
-      if (step === 0) renderSearch();
-      else if (step === 1) renderAnimes();
-      else renderEpisodes();
-    }
-    render();
+  const root = el("div", { class: "player-page" });
+  const player = new Player(page, root, {
+    bangumiId: base.bid, onStep: step, onRetry: open, onTogglePanel: togglePanel, onPickDanmaku: pickDanmaku, report,
+    onBack: () => { if (document.fullscreenElement) document.exitFullscreen(); else goBack(); },
+    onEnded: () => { if (episodesOf(current.road)[current.index + 1]) step(1); },
   });
+  const episodes = episodePanel(base.title, playEpisode);
+  const comments = commentsPanel(base.bid);
+  const panes = { episodes: episodes.node, comments: comments.node };
+  const tabs = connectedGroup([{ value: "episodes", label: "选集" }, { value: "comments", label: "评论" }], "episodes", showPane);
+  const closePanel = () => root.classList.remove("is-panel-open");
+  const panel = el("div", { class: "player-panel" },
+    el("div", { class: "player-tabs" }, tabs, iconBtn("close", { label: "关闭面板", tone: "surface", cls: "panel-close", onclick: closePanel })),
+    episodes.node, comments.node);
+  root.append(player.node, el("div", { class: "panel-scrim", onclick: closePanel }), panel);
+  page.append(root);
+
+  const episodesOf = (road) => roads[road] ? roads[road].episodes : [];
+  function showPane(key) {
+    if (!panes[key].hidden) { episodes.reveal(); return; }
+    Object.entries(panes).forEach(([name, node]) => { node.hidden = name !== key; });
+    slideIn(panes[key], key === "comments");
+    tabs.select(key);
+    if (key === "episodes") episodes.reveal();
+    else comments.show();
+  }
+  function togglePanel() {
+    if (root.classList.toggle("is-panel-open") && !episodes.node.hidden) episodes.reveal();
+  }
+  function step(direction) {
+    const list = episodesOf(current.road);
+    const index = current.index + direction;
+    if (!list.length) { toast("还没有可用的播放列表"); return; }
+    if (!list[index]) { toast(direction > 0 ? "已经是最新一集" : "已经是第一集"); return; }
+    toast("正在加载" + episodeName(list[index], index));
+    playEpisode(current.road, index);
+  }
+  // 页内换集：替换地址但不经过路由，避免退出全屏
+  function playEpisode(road, index) {
+    const episode = roads[road].episodes[index];
+    report();
+    current = { road, index, url: episode.src, name: episodeName(episode, index) };
+    history.replaceState(history.state, "", routeUrl("/play", episodeParams(base, road, index, episode)));
+    comments.follow(index + 1);
+    open();
+  }
+  async function open() {
+    task.abort();
+    task = new AbortController();
+    const { signal } = task;
+    const episode = current.index + 1;
+    player.reset([base.title, current.name && "[" + current.name + "]"].filter(Boolean).join(" "));
+    episodes.select(current.road, current.index);
+    if (base.bid) player.loadDanmaku("/api/danmaku?" + new URLSearchParams({ bangumiId: base.bid, episode })).catch(() => {});
+    try {
+      const [source, watched] = await Promise.all([
+        fetchJson("/api/resolve?" + new URLSearchParams({ plugin: base.plugin, episodeUrl: current.url }), { signal }),
+        fetchHistory(base),
+      ]);
+      if (signal.aborted) return;
+      const seconds = (progressOf(watched, episode).progressMs || 0) / 1000;
+      await player.start(source, player.config.resume && seconds > 5 ? seconds : 0, signal);
+    } catch (e) {
+      if (!signal.aborted) player.fail(e.status === 504 ? "视频解析超时，请重试。" : "视频解析失败，请重试或切换播放线路。");
+    }
+  }
+  function report() {
+    const position = player.video.currentTime;
+    if (!base.bid || !player.ready || position < 5) return;
+    fetch("/api/history/progress", {
+      method: "POST", keepalive: true, headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        bangumiId: base.bid, pluginName: base.plugin, episode: current.index + 1, road: current.road, progressMs: Math.floor(position * 1000),
+        lastSrc: current.url, episodeName: current.name, deviceId: getDeviceId(), src: base.src || "",
+      }),
+    }).catch(() => {});
+  }
+  async function loadRoads() {
+    if (!base.src) {
+      episodes.showState(emptyState({
+        icon: "video_library", title: "没有保存播放列表", compact: true,
+        actions: base.bid > 0 && [button("选择播放来源", { icon: "swap_horiz", onclick: () => go("/bangumi", { id: base.bid }) })],
+      }));
+      return;
+    }
+    episodes.showState(loadingNode(40));
+    try {
+      roads = recentRoads.key === base.plugin + "\n" + base.src ? recentRoads.roads : await fetchRoads(base, lifetime.signal);
+      episodes.setRoads(roads);
+    } catch (_) {
+      if (!lifetime.signal.aborted) episodes.showState(errorState({ title: "播放列表加载失败", message: "请检查网络连接后重试。", compact: true, onRetry: loadRoads }));
+    }
+  }
+  function pickDanmaku() {
+    openDanmakuSourceSheet(base.title, async ({ episodeId }) => {
+      try {
+        const count = await player.loadDanmaku("/api/danmaku/episode?episodeId=" + episodeId);
+        if (count == null) return;
+        player.danmaku.update({ enabled: true });
+        player.syncDanmaku();
+        toast(count ? "已切换弹幕源" : "暂无弹幕");
+      } catch (_) { toast("弹幕源切换失败"); }
+    });
+  }
+
+  const landscape = matchMedia("(orientation: landscape)");
+  const syncLayout = () => {
+    closePanel();
+    root.classList.toggle("is-filled", landscape.matches || !!document.fullscreenElement);
+    player.syncFullscreen();
+  };
+  page.on(landscape, "change", syncLayout);
+  page.on(document, "fullscreenchange", syncLayout);
+  page.on(window, "pagehide", report);
+  onSwipe(panel, (direction) => showPane(direction > 0 ? "comments" : "episodes"));
+  const timer = setInterval(() => { if (!player.video.paused) report(); }, PROGRESS_INTERVAL);
+  page.onDispose = () => {
+    report();
+    clearInterval(timer);
+    task.abort();
+    lifetime.abort();
+    player.dispose();
+  };
+
+  syncLayout();
+  comments.node.hidden = true;
+  comments.follow(current.index + 1);
+  open();
+  loadRoads();
 }

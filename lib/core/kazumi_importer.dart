@@ -198,6 +198,7 @@ class KazumiImporter {
           'episode': progress.episode,
           'road': progress.road,
           'progressMs': progress.progress.inMilliseconds,
+          'updatedAtMs': progress.updatedAtMs,
         };
       });
       final merged = await library.mergeHistory(
