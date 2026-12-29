@@ -276,11 +276,12 @@ function openDanmakuSourceSheet(initialKeyword, onPick) {
       try {
         const { items } = await fetchJson(url);
         if (current === turn) onItems(items);
-      } catch (_) {
+      } catch (e) {
         if (current !== turn) return;
+        const unauthorized = e.status === 403;
         show(next, desc, errorState({
-          title: error, message: "请检查网络连接后重试。", compact: true,
-          onRetry: () => request(next, desc, url, error, onItems), actions: [button(backLabel, { onclick: previous })],
+          title: error, message: unauthorized ? e.message : "请检查网络连接后重试。", compact: true,
+          onRetry: unauthorized ? null : () => request(next, desc, url, error, onItems), actions: [button(backLabel, { onclick: previous })],
         }));
       }
     }

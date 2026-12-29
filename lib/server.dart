@@ -30,6 +30,7 @@ import 'package:kazumi_web/request/apis/danmaku_api.dart';
 import 'package:kazumi_web/services/plugin/rule_engine_models.dart';
 import 'package:kazumi_web/services/storage/storage.dart';
 import 'package:kazumi_web/services/video_source/video_source_service.dart';
+import 'package:kazumi_web/utils/dandan_credentials.dart';
 import 'package:kazumi_web/utils/http_headers.dart';
 
 /// LAN Web 服务（独立版）。
@@ -405,8 +406,24 @@ class KazumiWebServer {
       });
     } catch (e, st) {
       logError('danmaku fetch failed', e, st);
-      return _jsonError(502, 'danmaku_failed', e.toString());
+      return _danmakuError(e, '弹幕加载失败，请稍后重试');
     }
+  }
+
+  /// 403 是弹弹play 不接受服务端的凭证，重试没有意义，直接说明原因。
+  Response _danmakuError(Object error, String message) {
+    if (error is! NetworkException || error.statusCode != 403) {
+      return _jsonError(502, 'danmaku_failed', message);
+    }
+    final configured = dandanCredentials.values.every((v) => v.isNotEmpty);
+    final response = (error.rawError as DioException).response;
+    final reason = response?.headers.value('x-error-message') ?? '403';
+    return _jsonError(
+        403,
+        'danmaku_unauthorized',
+        configured
+            ? '弹弹play 拒绝了请求（$reason），请检查服务端的凭证与系统时间'
+            : '服务端没有配置弹弹play 凭证，弹幕暂不可用');
   }
 
   // ====== 弹幕源切换（对齐上游 danmaku_source_sheet：搜索番剧 → 选分集） ======
@@ -429,7 +446,7 @@ class KazumiWebServer {
       });
     } catch (e, st) {
       logError('danmaku search failed', e, st);
-      return _jsonError(502, 'danmaku_failed', '弹幕源检索失败，请稍后重试');
+      return _danmakuError(e, '弹幕源检索失败，请稍后重试');
     }
   }
 
@@ -448,7 +465,7 @@ class KazumiWebServer {
       });
     } catch (e, st) {
       logError('danmaku episodes failed', e, st);
-      return _jsonError(502, 'danmaku_failed', '获取分集失败，请稍后重试');
+      return _danmakuError(e, '获取分集失败，请稍后重试');
     }
   }
 
@@ -466,7 +483,7 @@ class KazumiWebServer {
       });
     } catch (e, st) {
       logError('danmaku by episode failed', e, st);
-      return _jsonError(502, 'danmaku_failed', '弹幕加载失败，请稍后重试');
+      return _danmakuError(e, '弹幕加载失败，请稍后重试');
     }
   }
 

@@ -11,6 +11,9 @@ services:
     #   - "8333:8333"
     environment:
       - KAZUMI_WEB_PORT=8333
+      # 弹弹play 凭证（可选），取自 shell 或 .env 中的同名变量；不提供则没有弹幕
+      - DANDANAPI_APPID=${DANDANAPI_APPID:-}
+      - DANDANAPI_KEY=${DANDANAPI_KEY:-}
     volumes:
       - kazumi-data:/data
     restart: unless-stopped

@@ -23,6 +23,7 @@ COPY . .
 
 # 弹幕（dandanplay）与 Bangumi 镜像检索凭证，缺省时对应功能不可用、其余不受影响：
 #   docker build --build-arg DANDANAPI_APPID=... --build-arg DANDANAPI_KEY=... .
+# 弹幕凭证也可以在运行时用同名环境变量提供（docker run -e），优先于这里注入的值。
 ARG DANDANAPI_APPID=
 ARG DANDANAPI_KEY=
 ARG KAZUMI_APPID=

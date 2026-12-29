@@ -16,6 +16,9 @@ windows/flutter/ephemeral/
 .DS_Store
 Thumbs.db
 
+# 本地凭证
+.env
+
 # 本地辅助脚本，不进仓库
 *.py
 __pycache__/

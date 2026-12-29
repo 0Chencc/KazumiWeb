@@ -1,4 +1,5 @@
 .git
+.env
 build/
 .dart_tool/
 docs/

@@ -57,7 +57,7 @@ KazumiWeb 换了一条路：让电脑来跑规则引擎和视频解析，iPhone 
 - [X]  多视频源检索，选源后直达播放
 - [X]  视频代理（Referer / UA 注入、m3u8 重写、HLS 广告过滤）
 - [X]  视频源人机验证
-- [X]  番剧弹幕（弹弹play，支持切换弹幕源）
+- [X]  番剧弹幕（弹弹play，需自备凭证，支持切换弹幕源）
 - [X]  追番列表
 - [X]  历史记录（按设备区分，跨设备续播）
 - [X]  配色方案跟随桌面版
@@ -121,7 +121,7 @@ docker run -d --network host -v kazumi-data:/data ghcr.io/0chencc/kazumiweb:late
 docker compose up -d          # 或 docker build -t kazumi-web .
 ```
 
-数据持久化在 `/data` 卷，推荐 `--network host` 让局域网设备直达。
+数据持久化在 `/data` 卷，推荐 `--network host` 让局域网设备直达。需要弹幕时追加 `-e DANDANAPI_APPID=<appid> -e DANDANAPI_KEY=<key>`，compose 会读取 shell 或 `.env` 中的同名变量，凭证的获取方式见 [Q&A](#qa)。
 
 ## Q&A
 
@@ -144,6 +144,10 @@ A: 部分视频源启用了反爬人机验证。按网页提示完成验证后�
 
 A: 部分视频源直连质量不稳定，可在「我的 → 网络」开启 HTTP 代理，视频代理同样会经过该代理。
 
+#### Q: 为什么没有弹幕，弹幕源检索也失败（403）？
+
+A: 弹幕由弹弹play开放平台提供，访问需要应用凭证，目前的发布包与 Docker 镜像没有内置。在[弹弹play开发者中心](https://dev.dandanplay.com)创建应用并通过审核后，把 AppId 和 AppSecret 填入环境变量 `DANDANAPI_APPID` 和 `DANDANAPI_KEY` 再启动即可，无需重新编译。凭证无误仍被拒绝时，请检查系统时间是否准确。
+
 #### Q: 本程序和桌面版 Kazumi 是什么关系？
 
 A: 本程序独立运行，不依赖也不修改桌面版 Kazumi，只是复用其开源的规则引擎与解析实现，规则存储格式与桌面版一致。本机装有桌面版时会自动跟随其数据，没有装也能单独使用。
@@ -159,7 +163,7 @@ A: 不建议。服务没有任何认证，任何能访问端口的人都可以�
 
 #### Q: 自行编译后弹幕无法加载？
 
-A: 弹幕功能需要弹弹play开放平台凭证，编译时通过 `--dart-define` 注入（与上游 Kazumi 相同）。缺省时弹幕接口返回 403，其余功能不受影响。
+A: 弹幕功能需要弹弹play开放平台凭证，可以在运行时用环境变量提供（见使用者 Q&A），也可以在编译时通过 `--dart-define` 注入（与上游 Kazumi 相同），前者优先。缺省时弹幕接口返回 403，其余功能不受影响。
 
 #### Q: 无头模式为什么仍然需要显示环境？
 
@@ -210,7 +214,7 @@ git diff <old-tag>..<new-tag> -- lib/plugins lib/services/plugin \
 ```
 
 差异搬运后重跑 `flutter analyze` 即可发现签名级适配点。以下文件是有意的裁剪或替身，文件头有注明，同步时跳过：
-`services/storage/storage.dart`、`utils/constants.dart`、`request/core/network_config.dart`、`webview/video/video_webview_controller.dart`。
+`services/storage/storage.dart`、`utils/constants.dart`、`utils/dandan_credentials.dart`、`request/core/network_config.dart`、`webview/video/video_webview_controller.dart`。
 
 `dio` 必须与上游 `pubspec.lock` 锁定同一版本，否则拷贝代码中的 `switch` 会因枚举不穷尽而编译失败。
 
